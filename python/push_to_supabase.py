@@ -150,7 +150,7 @@ def _enrich_edges(game_list: list) -> None:
             _sigs.extend(matchup_signals(
                 g.get("home", {}), g.get("away", {}),
                 g.get("spread_home"), g.get("ml_home"), g.get("ml_away"),
-                lean=edge.get("lean"),
+                lean=edge.get("lean"), game_date=game_date,
             ))
         except Exception:
             pass

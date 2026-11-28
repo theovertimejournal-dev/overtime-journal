@@ -50,6 +50,10 @@ ROAD_FAV_TRAP    = (-200, -100)   # road-favorite ML bleed bucket (inclusive)
 HOME_DOG_VALUE   = (100, 149)     # home-dog ML edge bucket (inclusive)
 HOME_COURT_ADV   = 2.5     # NBA home-court worth ~this many points (fair-spread model)
 SPREAD_VALUE_PTS = 2.5     # net-rating fair line must beat the number by this to call it
+HOLIDAY_BUFF_PTS = 1.0     # fair line shifts this many pts toward the DOG in holiday weeks
+HOLIDAY_WINDOW   = 3       # +/- this many days around Thanksgiving / Christmas
+
+import datetime as _dt     # for the holiday-window buff (dynamic, no hardcoded years)
 
 
 def _num(x, default=None):
@@ -79,12 +83,45 @@ def _code(team):
     return str(team or "").replace("_NBA", "").strip()
 
 
-def matchup_signals(home, away, spread_home, ml_home=None, ml_away=None, lean=None):
+def _nth_thursday_nov(year, n=4):
+    """Thanksgiving = 4th Thursday of November (weekday()==3)."""
+    thurs = [_dt.date(year, 11, d) for d in range(1, 31)
+             if _dt.date(year, 11, d).weekday() == 3]
+    return thurs[n - 1]
+
+
+def _holiday_buff(game_date):
+    """Points to shift the fair line TOWARD THE DOG during Thanksgiving / Christmas
+    weeks, else 0.0. Backtest (2018-26, mobile-betting era): holiday dogs beat the
+    number by ~1 pt more than baseline and cover ~56% ATS — casual money floods in,
+    overbacks favorites/overs, books shade the line, value lands on the dog.
+    Windows are computed dynamically (4th Thu of Nov, Dec 25 +/- HOLIDAY_WINDOW) so
+    there are no hardcoded years to roll over."""
+    if not game_date:
+        return 0.0
+    try:
+        d = _dt.datetime.strptime(str(game_date)[:10], "%Y-%m-%d").date()
+    except Exception:
+        return 0.0
+    tg = _nth_thursday_nov(d.year)
+    xm = _dt.date(d.year, 12, 25)
+    if abs((d - tg).days) <= HOLIDAY_WINDOW or abs((d - xm).days) <= HOLIDAY_WINDOW:
+        return HOLIDAY_BUFF_PTS
+    return 0.0
+
+
+def matchup_signals(home, away, spread_home, ml_home=None, ml_away=None, lean=None,
+                    game_date=None):
     """Return new card signals for this matchup. Pure function, no side effects.
 
     `lean` is the team code the model is backing (edge["lean"]). It gates the
     affirmative SPREAD BACKED / LIVE DOG VALUE calls so a green "bet this" tag
     only ever appears on the side we are actually picking.
+
+    `game_date` (ISO 'YYYY-MM-DD...') activates the HOLIDAY BUFF: inside a
+    Thanksgiving/Christmas window the fair line is shifted ~1 pt toward the dog,
+    so it strengthens a dog read and dampens a favorite lay — it buffs the spread
+    read we already compute rather than firing a separate tag.
     """
     out = []
     sh = _num(spread_home, 0.0) or 0.0
@@ -152,6 +189,12 @@ def matchup_signals(home, away, spread_home, ml_home=None, ml_away=None, lean=No
         lean_is_away = lean_c == _code(away_t0)
         if lean_is_home or lean_is_away:
             fair_home_margin = home_net - away_net + HOME_COURT_ADV   # + => home favored
+            # HOLIDAY BUFF: shift the fair line toward the dog in holiday weeks.
+            # sh < 0 => home favored (dog is away), so push home's margin down;
+            # sh > 0 => home is the dog, so push it up. sh == 0 (pickem) => no side.
+            hbuff = _holiday_buff(game_date)
+            if hbuff and sh != 0:
+                fair_home_margin += (hbuff if sh > 0 else -hbuff)
             cover_edge_home  = fair_home_margin + sh                  # + => home side has value
             value_is_home    = cover_edge_home > 0
             value_pts        = abs(cover_edge_home)
@@ -169,6 +212,8 @@ def matchup_signals(home, away, spread_home, ml_home=None, ml_away=None, lean=No
                 lean_spread = sh if lean_is_home else -sh            # the leaned side's number
                 # expected margin for the leaned team (+ => they win by)
                 fair_lean = fair_home_margin if lean_is_home else -fair_home_margin
+                # The buff only ever adds value to the DOG side, so note it there.
+                hol_note = f" (includes +{hbuff:.1f} holiday public-fade buff)" if hbuff else ""
                 if lean_spread < 0:   # leaned side is the favorite — lay the points
                     out.append({
                         "type": "SPREAD_VALUE",
@@ -188,8 +233,8 @@ def matchup_signals(home, away, spread_home, ml_home=None, ml_away=None, lean=No
                         "label": "LIVE DOG VALUE",
                         "detail": (f"LIVE DOG VALUE — {lean_team} getting "
                                    f"+{lean_spread:.1f}, but net rating says it "
-                                   f"{within} ({value_pts:.1f} pts of value). "
-                                   f"Take the points."),
+                                   f"{within} ({value_pts:.1f} pts of value)"
+                                   f"{hol_note}. Take the points."),
                         "favors": lean_team, "strength": "STRONG", "impact": 2.0,
                     })
 

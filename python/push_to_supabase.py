@@ -150,6 +150,7 @@ def _enrich_edges(game_list: list) -> None:
             _sigs.extend(matchup_signals(
                 g.get("home", {}), g.get("away", {}),
                 g.get("spread_home"), g.get("ml_home"), g.get("ml_away"),
+                lean=edge.get("lean"),
             ))
         except Exception:
             pass
@@ -273,8 +274,70 @@ try:
 except Exception:
     pass  # No existing row — first insert
 
+# ── Parlay flag-scrub ──────────────────────────────────────────────────────────
+# build_parlay (in nba_edge_analyzer.py) picks legs on confidence/score alone and
+# runs BEFORE matchup_signals get attached in _enrich_edges() above — so it is blind
+# to the PAPER TIGER / BACKDOOR RISK / CHALK TRAP flags. This drops any parlay leg
+# that backs the side one of those CAUTION flags warns against, so the parlay-of-the-
+# day can never feature a leg the cards are flagging red. (On 2026-11-27 it ran
+# BOS -8.5 straight into a BACKDOOR RISK and the parlay busted on that leg.)
+_CAUTION_LABELS = {"PAPER TIGER", "BACKDOOR RISK", "CHALK TRAP"}
+
+def _matchup_teams(s):
+    """'ATL @ BOS' (or 'ATL vs BOS') -> frozenset({'ATL','BOS'})."""
+    parts = [p.strip() for p in str(s or "").replace(" vs ", " @ ").split("@")]
+    return frozenset(p for p in parts if p)
+
+def scrub_parlay(parlay, game_list):
+    """Return parlay with any leg removed that carries a CAUTION matchup-quality
+    flag against the picked side. Never raises — a scrub failure leaves the parlay
+    untouched rather than breaking the push."""
+    if not parlay or not parlay.get("legs"):
+        return parlay
+    try:
+        # matchup team-set -> caution signals attached to that game by _enrich_edges
+        caution_by_game = {}
+        for g in game_list or []:
+            edge = g.get("edge") or {}
+            cautions = [s for s in (edge.get("signals") or [])
+                        if (s or {}).get("label") in _CAUTION_LABELS]
+            if not cautions:
+                continue
+            key = frozenset(t for t in (g.get("away", {}).get("team", ""),
+                                        g.get("home", {}).get("team", "")) if t)
+            if key:
+                caution_by_game[key] = cautions
+
+        kept, dropped = [], []
+        for leg in parlay.get("legs", []):
+            lean = leg.get("lean_team")
+            cautions = caution_by_game.get(_matchup_teams(leg.get("matchup")), [])
+            # A flag favors the underdog; if the leg backs anyone else, it is on the
+            # exact side the flag warns against -> drop it.
+            bad = next((c for c in cautions
+                        if c.get("favors") and c.get("favors") != lean), None)
+            (dropped if bad else kept).append((leg, bad) if bad else leg)
+
+        if not dropped:
+            return parlay
+
+        out = dict(parlay)
+        out["legs"] = kept
+        out["leg_count"] = len(kept)
+        base = str(parlay.get("note", "")).strip()
+        scrub_txt = "; ".join(f"{l.get('pick')} ({b.get('label')})" for l, b in dropped)
+        out["note"] = (f"{base} — dropped for matchup flags: {scrub_txt}").strip(" —")
+        for leg, bad in dropped:
+            print(f"   ⚠️  Scrubbed parlay leg {leg.get('pick')} — {bad.get('label')}")
+        return out
+    except Exception as _e:
+        print(f"   parlay scrub skipped: {_e}")
+        return parlay
+# ── End parlay flag-scrub ───────────────────────────────────────────────────────
+
 # Apply parlay lock
 new_parlay = data.get("otj_parlay")
+new_parlay = scrub_parlay(new_parlay, games)   # drop legs a CAUTION flag warns against
 locked_parlay = freeze_parlay_odds(new_parlay, existing_parlay)
 
 # Inject locked parlay back into slate data

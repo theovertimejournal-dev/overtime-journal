@@ -16,6 +16,8 @@ const LABEL_COLORS = {
   "DEFENSE-BACKED": "#22c55e",
   "CHALK TRAP": "#ef4444",
   "HOME DOG VALUE": "#22c55e",
+  "SPREAD BACKED": "#22c55e",
+  "LIVE DOG VALUE": "#22c55e",
 };
 
 // Drop a leading "LABEL — " from the detail so it isn't shown twice next to the chip.

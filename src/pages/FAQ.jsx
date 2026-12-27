@@ -23,7 +23,7 @@ const FAQ_SECTIONS = [
       },
       {
         q: 'What does SHARP vs. LEAN mean for my bet sizing?',
-        a: `This is personal to your bankroll, but here's the framework OTJ uses internally:\n\nSHARP picks: Full unit. The model is as convicted as it gets.\nLEAN picks: Half unit. Real signal but lower certainty.\nINFO picks: These aren't picks. They're context for understanding the game.\n\nNever bet more than you're comfortable losing on any single game. A 60% win rate is excellent — that still means losing 4 out of 10.`,
+        a: `This is personal to your bankroll, and OTJ doesn't suggest bet sizes right now. SHARP and LEAN describe how strongly the model leans, not how likely the pick is to cover.\n\nEach tier's live record against the spread is shown at the top of the NBA page. At standard -110 odds you need about 52.4% to break even, so a tier below that is losing money.\n\nINFO games aren't picks. They're context for understanding the game.\n\nNever bet more than you're comfortable losing on any single game.`,
       },
       {
         q: 'Why are some games showing no pick?',
@@ -63,7 +63,7 @@ const FAQ_SECTIONS = [
       },
       {
         q: 'What counts as a win? Do pushes count?',
-        a: `A win is a pick that covered. A loss is a pick that didn't. Pushes (exact line hit) are not counted as wins or losses — they're excluded from the record entirely.\n\nUnit tracking uses a simplified model: +1.0 unit for a win, -1.1 units for a loss (to account for standard -110 vig). This gives you a realistic picture of profitability, not just raw win percentage.`,
+        a: `There are two records, and they measure different things.\n\nThe overall NBA game record is straight up: a win means the team the model leaned toward won the game, whether or not it covered the spread. Favorites win often, so this number looks high and doesn't show profit.\n\nThe SHARP and LEAN records at the top of the NBA page are against the spread, graded on the opening line. Pushes are excluded. That's the one to judge the model on: at -110 odds you need about 52.4% to break even.`,
       },
     ],
   },

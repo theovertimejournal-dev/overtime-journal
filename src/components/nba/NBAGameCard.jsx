@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Pill } from '../common/Pill';
 import { NBATeamColumn } from './NBATeamColumn';
-import { NBAEdgeSignals, VerdictBar } from './NBAEdgeSignals';
+import { NBAEdgeSignals, VerdictBar, reconcileVerdicts } from './NBAEdgeSignals';
 import { supabase } from '../../lib/supabase';
 
 const CONFIDENCE_COLORS = { SHARP: "#ef4444", LEAN: "#f59e0b", INFO: "#6b7280" };
@@ -598,7 +598,8 @@ export function NBAGameCard({ game, isExpanded, onToggle, betLog, onLogBet, user
             side by side pointing opposite ways. Kelly SIZE still rides along. */}
         <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap", alignItems: "center" }}>
           <VerdictBar game={game} />
-          {stakePct > 0 && (
+          {/* A stake size next to PASS / PASS / PASS is a contradiction: only size a real pick. */}
+          {stakePct > 0 && Object.values(reconcileVerdicts(game)).some((m) => m.verdict !== "PASS") && (
             <span
               style={chip("rgba(34,197,94,0.10)", "rgba(34,197,94,0.35)", "#22c55e")}
               title={stakeNote || "Fractional-Kelly suggested size as % of your OTJ Bucks roll"}

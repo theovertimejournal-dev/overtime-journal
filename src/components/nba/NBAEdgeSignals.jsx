@@ -65,7 +65,11 @@ function spreadPickText(game, team) {
 
 function mlPickText(game, team) {
   const home = game?.home?.team;
-  const ml = team === home ? game?.ml_home : game?.ml_away;
+  // Opening price first: ml_home / ml_away get overwritten with in-game odds, which
+  // turned a pregame read into nonsense like "LAC +1620" once the game tipped.
+  const ml = team === home
+    ? (game?.opening_ml_home ?? game?.ml_home)
+    : (game?.opening_ml_away ?? game?.ml_away);
   const n = ml != null ? parseInt(ml) : null;
   return n != null ? `${team} ${n > 0 ? "+" : ""}${n}` : team || null;
 }
@@ -117,9 +121,11 @@ export function reconcileVerdicts(game) {
   if (su && su.su_pick) {
     const tag = su.ml_value || su.tag;
     if (tag === "VALUE") mlFavors.push({ team: su.su_pick, why: su.note || "archetype value" });
+    // TRAP means "skip this favorite's ML", NOT "bet the dog". It can veto a pick
+    // on that favorite (split -> PASS) but never creates one on the other side.
     else if (tag === "TRAP") {
       const other = otherTeam(game, su.su_pick);
-      if (other) mlFavors.push({ team: other, why: su.note || "archetype says the favorite is overpriced" });
+      if (other) mlFavors.push({ team: other, vetoOnly: true, why: su.note || "archetype says the favorite is overpriced" });
     }
     // BALLAST / SOLID / COINFLIP -> no ML lean
   }
@@ -127,12 +133,16 @@ export function reconcileVerdicts(game) {
 
   const mlSides = [...new Set(mlFavors.map((m) => m.team).filter(Boolean))];
   let ml;
-  if (mlSides.length === 0) {
+  if (mlSides.length === 0 || mlFavors.every((m) => m.vetoOnly)) {
     ml = { verdict: "PASS", pick: null };
   } else if (mlSides.length === 1) {
     ml = { verdict: "LEAN", pick: mlPickText(game, mlSides[0]), favors: mlSides[0] };
   } else {
     ml = { verdict: "PASS", pick: null, conflict: true, sides: mlSides }; // models split -> no edge
+  }
+  // Same INFO rule as the spread: no play means no green pick.
+  if (isInfo && ml.verdict !== "PASS") {
+    ml = { verdict: "PASS", pick: null, infoOnly: true, note: ml.pick };
   }
   ml.reasons = byBet.ml;
 
@@ -236,7 +246,9 @@ function MarketBlock({ title, r, passLine, context }) {
 export function NBAEdgeSignals({ game }) {
   const v = reconcileVerdicts(game);
 
-  const mlPass = v.ml.conflict
+  const mlPass = v.ml.infoOnly
+    ? `Signals point to ${v.ml.note}, but the model rates this game INFO, so it's not a play.`
+    : v.ml.conflict
     ? `Models split — ${v.ml.sides?.join(" vs ")} — so no confident ML edge.`
     : "No priced moneyline edge.";
 

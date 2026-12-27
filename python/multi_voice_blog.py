@@ -54,6 +54,10 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_BLOG_WEBHOOK", "")
+# Model is configurable so a retired/renamed model never hard-crashes the run —
+# swap OTJ_BLOG_MODEL in the env instead of editing code. "claude-sonnet-5" (no
+# minor version) is retired and returns 400; this default is a current string.
+BLOG_MODEL = os.environ.get("OTJ_BLOG_MODEL", "claude-sonnet-5-5")
 
 if not SUPABASE_KEY or not ANTHROPIC_API_KEY:
     print("❌ Missing SUPABASE_SERVICE_KEY or ANTHROPIC_API_KEY")
@@ -487,7 +491,7 @@ def generate_blog(prompt: str) -> dict | None:
                 "content-type": "application/json",
             },
             json={
-                "model": "claude-sonnet-5",
+                "model": BLOG_MODEL,
                 "max_tokens": 8000,
                 "messages": [{"role": "user", "content": prompt}],
             },
@@ -529,6 +533,14 @@ def generate_blog(prompt: str) -> dict | None:
         return None
     except Exception as e:
         print(f"  ❌ Claude API error: {e}")
+        # Surface the API's actual reason (model-not-found, overlength, billing…)
+        # instead of just the HTTP status — this is where a 400 explains itself.
+        _r = locals().get("resp")
+        if _r is not None:
+            try:
+                print(f"  ↳ API said: {_r.text[:600]}")
+            except Exception:
+                pass
         return None
 
 
@@ -672,15 +684,68 @@ def format_tonight(slate: dict | None, label: str) -> str:
     return "\n".join(lines)
 
 
+def season_phase(sport: str, date_str: str) -> str:
+    """Rough calendar phase for a sport on a given date — month-based so there are
+    no hardcoded years to roll over. Returns 'regular', 'postseason', 'preseason'
+    or 'offseason'. Approximate: enough to pick games-vs-news framing, not to
+    schedule. Tune the month windows as the leagues shift."""
+    try:
+        m = datetime.strptime(str(date_str)[:10], "%Y-%m-%d").month
+    except Exception:
+        m = datetime.now().month
+    s = (sport or "").lower()
+    if s == "mlb":
+        if m in (11, 12, 1): return "offseason"   # hot stove / winter meetings
+        if m in (2, 3):      return "preseason"    # spring training
+        if m == 10:          return "postseason"
+        return "regular"                            # Apr–Sep
+    if s in ("nba", "nhl"):
+        if m in (7, 8, 9):   return "offseason"
+        if m == 10:          return "preseason"
+        if m in (5, 6):      return "postseason"
+        return "regular"                            # Nov–Apr
+    if s == "nfl":
+        if m in (3, 4, 5, 6): return "offseason"
+        if m in (7, 8):       return "preseason"
+        if m in (1, 2):       return "postseason"
+        return "regular"                            # Sep–Dec
+    return "regular"                                # default: treat as active
+
+
 def build_unified_prompt(date: str, mlb_recap_text: str, news_by_sport: dict,
                          tonight_text: str, moods: dict) -> str:
     """The full-blown unified multi-sport issue prompt."""
     nba_news    = format_news_block(news_by_sport, [("nba", "NBA")])
     soccer_news = format_news_block(news_by_sport, [("soccer", "SOCCER / WORLD CUP")])
-    around_news = format_news_block(news_by_sport, [
-        ("mlb", "MLB wire"), ("nhl", "NHL"), ("golf", "Golf"),
-        ("mma", "MMA"), ("boxing", "Boxing"), ("ncaa", "NCAA"), ("other", "More"),
-    ])
+
+    # Season-aware MLB: in the offseason there are no games to recap, but the wire
+    # is full of hot-stove news — route it into the MLB section instead of letting
+    # an empty recap make the voices say "no baseball today."
+    mlb_phase = season_phase("mlb", date)
+    mlb_offseason = mlb_phase in ("offseason", "preseason")
+    mlb_news = format_news_block(news_by_sport, [("mlb", "MLB wire")])
+
+    _around = [("nhl", "NHL"), ("golf", "Golf"), ("mma", "MMA"),
+               ("boxing", "Boxing"), ("ncaa", "NCAA"), ("other", "More")]
+    if not mlb_offseason:
+        _around = [("mlb", "MLB wire")] + _around   # in-season: wire rides Around Sports
+    around_news = format_news_block(news_by_sport, _around)
+
+    if mlb_offseason:
+        _hdr = "OFFSEASON · HOT STOVE" if mlb_phase == "offseason" else "SPRING TRAINING"
+        mlb_block = (f"═══ ⚾ MLB — {_hdr} (no games today — this is the WIRE: "
+                     f"trades, signings, rumors, winter meetings) ═══\n"
+                     f"{mlb_news or 'No MLB wire items in the feed.'}")
+        mlb_structure = ("2. ⚾ MLB — it's the OFFSEASON, so there are NO games to recap. "
+                         "Cover the hot-stove WIRE above (trades, signings, rumors). "
+                         "NEVER say 'no baseball today' when wire items exist — journal them. "
+                         "Omit this segment only if the wire is genuinely empty.")
+    else:
+        mlb_block = (f"═══ ⚾ MLB — YESTERDAY (recap facts; the model already tagged "
+                     f"upsets/blowouts — you supply the commentary) ═══\n"
+                     f"{mlb_recap_text or 'No MLB recap data for this date.'}")
+        mlb_structure = ("2. ⚾ MLB — the recap: OTJ's top moves and how they hit, any "
+                         "UPSETS, any BLOWOUTS. Use only the recap facts above.")
 
     return f"""Write the OTJ Daily Journal for {date} — a UNIFIED, multi-sport issue.
 
@@ -696,8 +761,7 @@ THE THREE VOICES:
 {CHARACTERS["krash"]["base_personality"]}
 — today: {moods["krash"]}
 
-═══ ⚾ MLB — YESTERDAY (recap facts; the model already tagged upsets/blowouts — you supply the commentary) ═══
-{mlb_recap_text or "No MLB recap data for this date."}
+{mlb_block}
 
 ═══ 🏀 NBA — NEWS WIRE ═══
 {nba_news or "No NBA news items in the feed."}
@@ -713,7 +777,7 @@ THE THREE VOICES:
 
 STRUCTURE — build the entry from these segments, in order, each with its own dramatic header:
   1. THE RUNDOWN — 4-6 one-line bullets: the biggest beats across ALL sports. The skim layer.
-  2. ⚾ MLB — the recap: OTJ's top moves and how they hit, any UPSETS, any BLOWOUTS. Use only the recap facts above.
+  {mlb_structure}
   3. 🏀 NBA — the news that actually matters (trades/signings). The voices react. Save the biggest shock for a "SHOCKWAVE" callout if one qualifies (a star changing teams).
   4. ⚽ WORLD CUP / SOCCER — the news that matters. OMIT this segment entirely if there are no soccer items.
   5. AROUND SPORTS — a quick lightning round of anything else worth a line. Omit if empty.
@@ -761,9 +825,14 @@ news_by_sport = pull_news(days_back=2, per_sport=6)
 news_count = sum(len(v) for v in news_by_sport.values())
 print(f"  📰 News items: {news_count} across {len(news_by_sport)} sports")
 
-# 3) Tonight's slate for the What's Next preview (MLB first, then NBA if in season)
+# 3) Tonight's slate for the What's Next preview — only check sports in season
 tonight_bits = []
-for sport, label in [("mlb", "⚾ MLB tonight"), ("nba", "🏀 NBA tonight")]:
+_tonight_sports = []
+if season_phase("mlb", today_et) in ("regular", "postseason"):
+    _tonight_sports.append(("mlb", "⚾ MLB tonight"))
+if season_phase("nba", today_et) in ("regular", "postseason", "preseason"):
+    _tonight_sports.append(("nba", "🏀 NBA tonight"))
+for sport, label in _tonight_sports:
     t = format_tonight(pull_today_slate(sport, today_et), label)
     if t:
         tonight_bits.append(t)

@@ -2623,50 +2623,14 @@ def calculate_edge(home: dict, away: dict, spread_home=0) -> dict:
         lean = None
     # ── End decimation override ───────────────────────────────────────────────
 
-    # ── Spread Intelligence — show cover rates, don't suppress leans ─────────
-    # Data from 1,043 games: cover rate by spread size (elite/avg home vs tank away)
-    # No hard caps — let the user see the data and decide
-    spread_val = abs(float(spread_home or 0))
-
-    if spread_val >= 6.0:
-        # Determine cover rate bracket from our data
-        if spread_val <= 8.5:
-            cover_pct = "68.5%"
-            ev_note = "+$33.80 EV at -110"
-            verdict = "STRONG VALUE"
-        elif spread_val <= 10.5:
-            cover_pct = "60.3%"
-            ev_note = "+$16.60 EV at -110"
-            verdict = "PROFITABLE"
-        elif spread_val <= 12.5:
-            cover_pct = "52.1%"
-            ev_note = "~breakeven at -110"
-            verdict = "THIN EDGE"
-        elif spread_val <= 14.5:
-            cover_pct = "45.2%"
-            ev_note = "-$6.40 EV at -110"
-            verdict = "BELOW BREAKEVEN"
-        elif spread_val <= 17.5:
-            cover_pct = "39.7%"
-            ev_note = "-$15+ EV at -110"
-            verdict = "LOSING BET — consider alt line or ML"
-        else:
-            cover_pct = "27.4%"
-            ev_note = "-$26+ EV at -110"
-            verdict = "PASS — buy down to -10.5 or ML only"
-
-        strength = "STRONG" if spread_val <= 10.5 else "MODERATE" if spread_val <= 12.5 else "CAUTION"
-
-        signals.append({
-            "type": "SPREAD_INTEL",
-            "detail": (
-                f"Spread {spread_val} pts — covers {cover_pct} of the time. "
-                f"{ev_note}. {verdict}"
-            ),
-            "favors": "INFO",
-            "strength": strength,
-            "impact": 0,  # informational only — no score suppression
-        })
+    # ── Spread Intelligence — REMOVED 2026-12-01 ─────────────────────────────
+    # Deleted the hardcoded cover%-by-spread-SIZE table (6.5 -> "68.5%", etc.).
+    # It was applied to every game with zero team context, so it claimed the same
+    # cover rate for a number regardless of who was playing — and those were not
+    # real ATS cover rates (any number covers ~50%). The net-rating signals
+    # (PAPER TIGER / SPREAD BACKED / BACKDOOR RISK in otj_matchup_signals) already
+    # judge whether THIS number is short or long for THESE teams. This block was
+    # impact:0 (informational only), so removing it does not change any score.
 
     # Pace intelligence
     h_pace = home.get("pace", 100) or 100

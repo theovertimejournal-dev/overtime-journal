@@ -22,6 +22,16 @@ ARCHETYPE_STATS = {
     ("mid",   "elite"): (0.568,  0.138, 37),
 }
 
+# When a bucket's win rate may be priced against tonight's moneyline.
+# A bucket is an AVERAGE over the games it came from, mostly favorites. Dropping that
+# average onto any price produced nonsense: a +342 dog tagged "+216% ML ROI" off a
+# 14-game bucket. So a VALUE/TRAP call needs both:
+#   MIN_N   - enough games for the rate to mean anything
+#   MAX_GAP - the rate within this distance of the win chance the price implies;
+#             further off, tonight's game isn't like the games in the bucket.
+MIN_N = 30
+MAX_GAP = 0.12
+
 # Tier cutoffs on net rating. Rough; tune with sample.
 def classify_tier(net_rating):
     try:
@@ -60,6 +70,20 @@ def _ev_roi(win_prob, ml):
         return None
     profit = (100.0 / abs(f)) if f < 0 else (f / 100.0)
     return win_prob * profit - (1.0 - win_prob)
+
+
+def _implied_prob(ml):
+    """Win chance the moneyline needs to break even (vig included)."""
+    f = _to_float(ml)
+    if f is None or f == 0:
+        return None
+    return abs(f) / (abs(f) + 100.0) if f < 0 else 100.0 / (f + 100.0)
+
+
+def _comparable(su_win, n, ml):
+    """True when the bucket's win rate can fairly be priced at this moneyline."""
+    imp = _implied_prob(ml)
+    return imp is not None and n >= MIN_N and abs(su_win - imp) <= MAX_GAP
 
 
 def evaluate_su_ml(lean, home_team, away_team, home_net, away_net,
@@ -102,8 +126,9 @@ def evaluate_su_ml(lean, home_team, away_team, home_net, away_net,
     # sample happened to carry — NOT tonight's number. A 59% win rate is value at
     # -117 and a trap at -203; only pricing it against pick_ml can tell them apart.
     live_roi = _ev_roi(su_win, pick_ml)
-    if live_roi is None:
-        value = ""                      # no price -> can't judge value
+    if live_roi is None or not _comparable(su_win, n, pick_ml):
+        value = ""                      # no price, thin sample, or not a comparable price
+        live_roi = None
     elif live_roi >= 0.05:
         value = "VALUE"
     elif live_roi <= -0.10:
@@ -133,13 +158,14 @@ if __name__ == "__main__":
     import json
     # (name, lean, home, away, home_net, away_net, ml_home, ml_away)
     tests = [
-        ("elite vs tank ballast",  "DEN", "DEN", "WAS",  8.0, -9.0, -600,  450),
-        ("mid vs tank value",      "BKN", "BKN", "CHI", -4.0, -8.0, -180,  150),
-        ("mid vs elite DOG value", "SAC", "BOS", "SAC",  6.0,  0.5, -240,  200),
-        ("elite vs bad TRAP",      "OKC", "OKC", "POR",  7.0, -4.0, -450,  350),
-        ("LAL -203 (was fake VALUE)", "LAL", "MEM", "LAL", 3.7, 4.8,  169, -203),
-        ("same elite-elite @ -130",   "LAL", "MEM", "LAL", 3.7, 4.8,  110, -130),
+        ("dog, 14-game bucket",       "IND", "DEN", "IND",  1.0,  0.0, -440,  342),
+        ("thin sample favorite",      "DET", "DET", "POR",  1.0,  0.0, -134,  113),
+        ("bucket far from price",     "HOU", "HOU", "OKC",  6.0, -4.0, -1320, 800),
+        ("mid vs tank, fair price",   "CLE", "CLE", "WAS",  1.0, -9.0, -397,  313),
+        ("elite vs mid, fair price",  "SAS", "SAS", "ATL",  6.0,  0.0, -191,  160),
+        ("LAL -203 overpriced",       "LAL", "MEM", "LAL",  3.7,  4.8,  169, -203),
+        ("no price yet",              "LAL", "LAL", "MEM",  3.7,  4.8, None, None),
     ]
     for name, lean, h, a, hn, an, mlh, mla in tests:
         r = evaluate_su_ml(lean, h, a, hn, an, mlh, mla)
-        print(f"{name:26} -> {r['su_pick']:4} [{r['tag']:8}] {r['note']}")
+        print(f"{name:27} -> {r['su_pick']:4} [{r['tag']:8}] {r['note']}")

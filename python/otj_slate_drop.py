@@ -101,7 +101,7 @@ if traps:
     blocks.append("**⚠️ Traps to skip**\n" + "\n".join(traps))
 
 desc = "\n\n".join(blocks)
-desc += "\n\n_Sizes are fractional-Kelly. Verify lines at your book · not financial advice 🏀_"
+desc += "\n\n_Verify lines at your book · not financial advice 🏀_"
 
 pretty_date = datetime.strptime(game_date, "%Y-%m-%d").strftime("%a %b %-d")
 try:

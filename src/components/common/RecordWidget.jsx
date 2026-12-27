@@ -75,7 +75,7 @@ export function RecordWidget({ slate }) {
       alignItems: "center",
     }}>
       <div style={{ fontSize: 10, color: "#4a5568", textTransform: "uppercase", letterSpacing: "0.08em", marginRight: 4 }}>
-        OTJ Record
+        OTJ Record · straight up
       </div>
       <div style={{ width: 1, height: 20, background: "rgba(255,255,255,0.06)" }} />
       {stats.map((s, i) => (

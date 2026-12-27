@@ -18,6 +18,7 @@ What it does NOT do:
 Usage:
   python refresh_odds.py
   python refresh_odds.py --date=2026-03-15
+  python refresh_odds.py --closing    # only games about to tip; saves the true close
 """
 
 import sys
@@ -50,6 +51,10 @@ TANK01_HEADERS = {
     "x-rapidapi-key": TANK01_KEY,
     "x-rapidapi-host": "tank01-fantasy-stats.p.rapidapi.com"
 }
+
+# --closing mode: only touch games tipping within this many minutes.
+CLOSING_WINDOW_MIN = int(os.environ.get("OTJ_CLOSING_WINDOW_MIN", "12"))
+closing_only = "--closing" in sys.argv[1:]
 
 # ── Args ──────────────────────────────────────────────────────────────────────
 game_date = datetime.now().strftime("%Y-%m-%d")
@@ -141,21 +146,50 @@ if not games:
     print("  ℹ️  No games on slate — nothing to refresh")
     sys.exit(0)
 
+# ── Closing mode: narrow to games about to tip, or stop before any API call ──
+def minutes_to_tip(game, now_utc):
+    tip = _parse_status_dt(game.get("game_time")) or _parse_status_dt(game.get("status"))
+    if tip is None:
+        return None
+    if tip.tzinfo is None:
+        tip = tip.replace(tzinfo=timezone.utc)
+    return (tip - now_utc).total_seconds() / 60.0
+
+if closing_only:
+    _now = datetime.now(timezone.utc)
+    games = [g for g in games
+             if (m := minutes_to_tip(g, _now)) is not None and 0 < m <= CLOSING_WINDOW_MIN]
+    if not games:
+        print(f"  ℹ️  No tips in the next {CLOSING_WINDOW_MIN} min — nothing to close")
+        sys.exit(0)
+    print(f"  🔒 Saving closing lines for: {[g.get('matchup') for g in games]}")
+
 # ── Step 2: Pull fresh odds from BDL ─────────────────────────────────────────
 print("\n⏳ Pulling fresh odds from BDL...")
+# BDL caps a page at 100 rows and odds return one row per game per sportsbook, so
+# page 1 alone runs out after about 9 games. Follow the cursor to get every game.
+odds_data, _cursor = [], None
 try:
-    resp = requests.get(
-        "https://api.balldontlie.io/v2/odds",
-        params={"dates[]": game_date, "per_page": 100},
-        headers=BDL_HEADERS,
-        timeout=20
-    )
-    resp.raise_for_status()
-    odds_data = resp.json().get("data", [])
+    for _ in range(20):
+        _params = {"dates[]": game_date, "per_page": 100}
+        if _cursor:
+            _params["cursor"] = _cursor
+        resp = requests.get(
+            "https://api.balldontlie.io/v2/odds",
+            params=_params,
+            headers=BDL_HEADERS,
+            timeout=20
+        )
+        resp.raise_for_status()
+        _body = resp.json()
+        odds_data.extend(_body.get("data") or [])
+        _cursor = (_body.get("meta") or {}).get("next_cursor")
+        if not _cursor:
+            break
     print(f"  ✅ {len(odds_data)} odds rows returned")
 except Exception as e:
-    print(f"  ⚠ BDL odds fetch failed: {e}")
-    odds_data = []
+    # Keep the pages that did arrive rather than dropping the whole refresh.
+    print(f"  ⚠ BDL odds fetch failed after {len(odds_data)} rows: {e}")
 
 # Build game_id → matchup map from BDL games endpoint
 print("⏳ Building game ID map from BDL...")
@@ -206,6 +240,8 @@ print(f"  Matched odds for: {list(odds_by_matchup.keys())}")
 print("\n⏳ Pulling fresh injuries from Tank01...")
 tank01_injuries = {}
 try:
+    if closing_only:
+        raise RuntimeError("skipped in closing mode")
     resp = requests.get(
         "https://tank01-fantasy-stats.p.rapidapi.com/getNBAInjuryList",
         headers=TANK01_HEADERS,

@@ -563,7 +563,18 @@ def scan_line_movements():
     print("  Scanning line movements...", end=" ")
     
     # Get latest odds
-    odds_data = bdl_get("v2/odds", {"dates[]": scan_date, "per_page": 100})
+    # BDL caps a page at 100 rows (one per game per sportsbook), so follow the cursor
+    # or games past roughly the ninth never get scanned.
+    odds_data, cursor = {"data": []}, None
+    for _ in range(20):
+        params = {"dates[]": scan_date, "per_page": 100}
+        if cursor:
+            params["cursor"] = cursor
+        page = bdl_get("v2/odds", params)
+        odds_data["data"].extend(page.get("data") or [])
+        cursor = (page.get("meta") or {}).get("next_cursor")
+        if not cursor:
+            break
     if not odds_data.get("data"):
         print("no odds data")
         return 0

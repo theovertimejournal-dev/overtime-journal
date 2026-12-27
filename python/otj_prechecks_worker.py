@@ -34,6 +34,10 @@ RUN_TIMEOUT  = int(os.environ.get("PRECHECK_RUN_TIMEOUT", "240"))
 
 HERE   = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "otj_prechecks.py")
+# Saves the true closing line for games about to tip. GitHub's cron ran this a couple
+# of hours early on a typical night, so the "close" wasn't one. Needs BALLDONTLIE_API_KEY
+# in Railway → Variables; exits before any odds call when nothing is about to tip.
+CLOSER = os.path.join(HERE, "refresh_odds.py")
 
 # Phrases the engine prints when there's nothing to act on → back off to idle cadence.
 IDLE_MARKERS = ("no games", "no slate", "nothing to watch", "no games in window")
@@ -61,6 +65,28 @@ def run_once():
         return ""
 
 
+def lock_closing_lines():
+    """Save closes for games about to tip. Returns True while a slate exists, so the
+    loop keeps its fast cadence through the evening. Best effort: a failure here must
+    never stop the injury alerts."""
+    if not os.path.exists(CLOSER):
+        return False
+    try:
+        r = subprocess.run(
+            [sys.executable, CLOSER, "--closing"],
+            cwd=HERE, timeout=RUN_TIMEOUT, capture_output=True, text=True,
+        )
+        out = (r.stdout or "").strip()
+        if out and "nothing to close" not in out:
+            print(out, flush=True)
+        if r.returncode != 0:
+            print(f"[worker] closing-line error: {(r.stderr or '').strip()[-500:]}", flush=True)
+        return "slate_id:" in out
+    except Exception as e:
+        print(f"[worker] closing-line run failed: {e}", flush=True)
+        return False
+
+
 def main():
     if not os.path.exists(SCRIPT):
         print(f"[worker] FATAL: can't find {SCRIPT}", flush=True)
@@ -69,8 +95,11 @@ def main():
     while True:
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         print(f"[worker] {stamp} tick", flush=True)
+        has_slate = lock_closing_lines()   # first: closes are the most time-sensitive
         out = run_once().lower()
-        idle = any(m in out for m in IDLE_MARKERS)
+        # The engine says "no slate" after 7-8PM ET (UTC date rollover), right when most
+        # games tip, so only slow down when the closer can't find a slate either.
+        idle = any(m in out for m in IDLE_MARKERS) and not has_slate
         time.sleep(IDLE_SECONDS if idle else POLL_SECONDS)
 
 

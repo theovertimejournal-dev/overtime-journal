@@ -91,6 +91,22 @@ def bdl_get(endpoint: str, params: dict = None) -> dict:
         return {}
 
 
+def bdl_get_all(endpoint: str, params: dict = None, max_pages: int = 20) -> list:
+    """Every row across all pages. BDL caps a page at 100 rows, and odds return one
+    row per game per sportsbook, so page 1 alone runs out after about 9 games."""
+    rows, cursor = [], None
+    for _ in range(max_pages):
+        page = dict(params or {}, per_page=100)
+        if cursor:
+            page["cursor"] = cursor
+        data = bdl_get(endpoint, page)
+        rows.extend(data.get("data") or [])
+        cursor = (data.get("meta") or {}).get("next_cursor")
+        if not cursor:
+            break
+    return rows
+
+
 # ── ESPN abbreviation map (ESPN uses different abbrevs than BDL in some cases) ─
 ESPN_ABBREV_MAP = {
     "GS": "GSW", "SA": "SAS", "NO": "NOP", "NY": "NYK", "UTAH": "UTA",
@@ -490,12 +506,12 @@ def get_team_games(team_id: int, game_date: str, last_n: int = 10) -> list:
 
 def get_todays_odds(game_date: str) -> dict:
     """Fetch betting odds for today's games. Returns dict keyed by game_id."""
-    data = bdl_get("v2/odds", {"dates[]": game_date, "per_page": 100})
+    rows = bdl_get_all("v2/odds", {"dates[]": game_date})
     odds_by_game = {}
     # Prefer DraftKings, fallback to FanDuel, then Caesars
     vendor_priority = ["draftkings", "fanduel", "caesars", "betmgm", "bet365"]
 
-    for row in data.get("data", []):
+    for row in rows:
         game_id = row.get("game_id")
         vendor = row.get("vendor", "")
         if game_id not in odds_by_game:

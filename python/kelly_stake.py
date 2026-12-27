@@ -18,7 +18,16 @@ Core math:
 Everything is config-driven; retune TIER_COVER as the live sample grows.
 """
 
+import os
+
 BREAK_EVEN_110 = 0.5238   # -110 juice
+
+# OFF by default. The TIER_COVER rates below did not hold up: graded against the
+# opening spread, SHARP and LEAN are both under break-even this season, so any
+# "suggested size" would tell people to stake money on a losing tier. Turn back on
+# with OTJ_STAKING_ENABLED=1 only after TIER_COVER is re-measured from the
+# otj_pick_grades view and clears BREAK_EVEN_110.
+STAKING_ENABLED = os.environ.get("OTJ_STAKING_ENABLED", "0") == "1"
 
 # Measured ATS cover% by tier (spread bets, opening line). Retune with sample.
 TIER_COVER = {"SHARP": 0.609, "LEAN": 0.580}
@@ -66,6 +75,10 @@ def recommend_stake(bankroll: float, confidence: str, odds: float = -110,
                     is_fade: bool = False, kelly_mult: float = 0.25,
                     shrink: float = 0.5, max_frac: float = 0.05) -> dict:
     """Main entry. tier + price + roll -> dict(stake, stake_pct, p_used, note)."""
+    if not STAKING_ENABLED:
+        return {"stake": 0.0, "stake_pct": 0.0, "p_used": None,
+                "note": "sizing off until the tiers beat the spread"}
+
     if is_fade:
         p = FADE_COVER
         amt = stake(bankroll, p, odds, kelly_mult=kelly_mult, max_frac=FADE_MAX_FRAC)

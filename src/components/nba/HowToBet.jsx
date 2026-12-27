@@ -1,15 +1,16 @@
 import { useState } from "react";
+import { useTierRecord, tierText, BREAK_EVEN } from "../../hooks/useTierRecord";
 
 /**
  * HowToBet — self-contained "how to read the card" guide.
  * Renders a small trigger button + a modal. Drop <HowToBet /> anywhere
  * (e.g. the NBA dashboard header). No props, manages its own state.
  *
- * Numbers reflect the v2 model (backtested on 400+ graded picks, opening lines).
- * Update the hit-rate figures here if the tiers get re-tuned.
+ * Hit rates come live from graded picks (useTierRecord). Don't type them in here.
  */
 export default function HowToBet() {
   const [open, setOpen] = useState(false);
+  const record = useTierRecord();
 
   return (
     <>
@@ -26,8 +27,9 @@ export default function HowToBet() {
             </div>
 
             <p className="htb-intro">
-              We rebuilt the model on 400+ graded picks. Here's what every tag and
-              number means now — and how to actually bet it.
+              Here's what every tag and number means, with each tier's real record
+              against the spread. Break-even at -110 is <b>{BREAK_EVEN}%</b>. A tier below
+              that is losing money.
             </p>
 
             {/* TIERS */}
@@ -35,15 +37,15 @@ export default function HowToBet() {
             <div className="htb-row">
               <span className="htb-tag sharp">SHARP</span>
               <div>
-                <b>Our best plays.</b> Home team with a moderate model edge.
-                Hits <b>~61% against the spread</b> historically. This is where the money is.
+                <b>The model's strongest lean.</b> Home team with a moderate model edge.
+                Record: <b>{tierText(record, "SHARP")}</b>.
               </div>
             </div>
             <div className="htb-row">
               <span className="htb-tag lean">LEAN</span>
               <div>
-                <b>Solid secondary plays.</b> Small edge on a road team. ~58% ATS.
-                Bet lighter than SHARP.
+                <b>A lighter lean.</b> Small edge on a road team.
+                Record: <b>{tierText(record, "LEAN")}</b>.
               </div>
             </div>
             <div className="htb-row">
@@ -56,9 +58,9 @@ export default function HowToBet() {
             <div className="htb-row">
               <span className="htb-tag fade">FADE</span>
               <div>
-                <b>The model likes a big road favorite too much.</b> That's historically
-                its worst spot (covers ~17%), so we flag it to consider the <i>other</i> side —
-                small stake, we're still proving it out.
+                <b>The model likes a big road favorite too much.</b> That
+                looked like its worst spot in a very small sample, so we flag it. It's
+                unproven, so treat it as something to watch, not a bet.
               </div>
             </div>
 
@@ -69,17 +71,14 @@ export default function HowToBet() {
               <b> Positive = it leans the home team, negative = the road team.</b> The
               catch we learned the hard way: a <i>huge</i> score (±10 or more) usually means
               the model is <b>missing something</b> (an injury, rest, a letdown spot) — not
-              that it found gold. So our strongest plays sit in the <b>moderate zone (+3 to +10, home)</b>,
-              not on the biggest numbers.
+              that it found gold.
             </p>
 
             {/* STAKE */}
-            <div className="htb-section">SUGGESTED STAKE %</div>
+            <div className="htb-section">BET SIZE</div>
             <p className="htb-p">
-              How much of your bankroll the math says to risk, using fractional Kelly
-              sizing. SHARP ≈ 2% of roll, LEAN ≈ 1.5%, INFO = 0 (no play). If a favorite
-              is heavily juiced (think −400), it auto-sizes toward <b>$0</b> — the edge
-              can't beat that price, so the model won't let you overbet it.
+              Suggested sizes are <b>turned off</b>. Sizing only makes sense when a tier is
+              beating the spread, so they stay off until the graded record supports them.
             </p>
 
             {/* MONEYLINE TAGS */}
@@ -118,9 +117,9 @@ export default function HowToBet() {
             {/* HOW TO BET */}
             <div className="htb-section">THE SHORT VERSION</div>
             <ul className="htb-list">
-              <li>Stick to <b>SHARP</b> and <b>LEAN</b>. Skip INFO.</li>
-              <li>Size with the <b>suggested %</b> — don't flat-bet everything the same.</li>
-              <li>Bigger score ≠ better bet. Trust the <b>moderate</b> edges.</li>
+              <li>Check the tier's <b>ATS record</b> first. Under {BREAK_EVEN}% is losing money.</li>
+              <li><b>PASS</b> means no bet, whatever the tier says. Skip INFO.</li>
+              <li>Bigger score ≠ better bet.</li>
               <li>Straights beat parlays. If you parlay, keep it light.</li>
               <li><b>💰 VALUE</b> = play the moneyline · <b>⚠️ TRAP</b> = skip it.</li>
               <li>Tap a team name to see its <b>roster + averages</b> and who's OUT.</li>

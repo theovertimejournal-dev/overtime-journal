@@ -419,7 +419,11 @@ export function NBAGameCard({ game, isExpanded, onToggle, betLog, onLogBet, user
   const cc = CONFIDENCE_COLORS[edge.confidence] || "#6b7280";
 
   // ── v2 badges: Kelly suggested stake size + SU/ML archetype tag ──
-  const stakePct = typeof edge.suggested_stake_pct === "number" ? edge.suggested_stake_pct : 0;
+  // Sizing is off: SHARP and LEAN are under break-even against the spread this season.
+  // Slates saved before the switch still carry a stake, so gate it here too.
+  // Turn on together with OTJ_STAKING_ENABLED in python/kelly_stake.py.
+  const SHOW_STAKE = false;
+  const stakePct = SHOW_STAKE && typeof edge.suggested_stake_pct === "number" ? edge.suggested_stake_pct : 0;
   const stakeNote = edge.stake_note || "";
   const suMl = edge.su_ml || null;
   const SU_ML_STYLE = {

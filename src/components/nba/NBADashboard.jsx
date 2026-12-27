@@ -332,7 +332,7 @@ export default function NBADashboard({ user, profile }) {
       {slate?.yesterday_results?.length > 0 && (
         <div style={{ background: "rgba(34,197,94,0.06)", border: "1px solid rgba(34,197,94,0.15)", borderRadius: 10, padding: "14px 18px", marginBottom: 14 }}>
           <div style={{ fontSize: 12, fontWeight: 700, color: "#22c55e", marginBottom: 4 }}>
-            ✅ LAST NIGHT: {slate.yesterday_record} (CUMULATIVE: {slate.cumulative_record})
+            ✅ LAST NIGHT: {slate.yesterday_record} STRAIGHT UP (CUMULATIVE: {slate.cumulative_record})
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
             {slate.yesterday_results.map((r, i) => (

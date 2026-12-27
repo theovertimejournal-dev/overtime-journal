@@ -1,16 +1,18 @@
 import HowToBet from "./HowToBet";
+import { useTierRecord, tierText, BREAK_EVEN } from "../../hooks/useTierRecord";
 
 /**
  * SlateLegend — always-visible key for the top of the NBA slate page.
- * Compact tier chips + a one-line score/stake explainer + the full "How to bet"
+ * Compact tier chips with their LIVE spread record + a one-line score explainer + the full "How to bet"
  * modal button. Drop <SlateLegend /> above the list of game cards.
  */
 export default function SlateLegend() {
+  const record = useTierRecord();
   const chips = [
-    { tag: "SHARP", cls: "sharp", note: "best plays · ~61% ATS" },
-    { tag: "LEAN",  cls: "lean",  note: "solid · ~58%" },
+    { tag: "SHARP", cls: "sharp", note: tierText(record, "SHARP") },
+    { tag: "LEAN",  cls: "lean",  note: tierText(record, "LEAN") },
     { tag: "INFO",  cls: "info",  note: "context only, no play" },
-    { tag: "FADE",  cls: "fade",  note: "model's blind spot — flip it" },
+    { tag: "FADE",  cls: "fade",  note: "possible model blind spot · unproven" },
   ];
 
   return (
@@ -30,9 +32,9 @@ export default function SlateLegend() {
       </div>
 
       <div className="sl-fine">
-        <span><b>SCORE</b> + = leans home, − = leans road · <b>moderate edges beat extreme ones</b></span>
+        <span><b>SCORE</b> + = leans home, − = leans road </span>
         <span className="sl-dot">·</span>
-        <span><b>%</b> = suggested bankroll stake</span>
+        <span><b>ATS</b> = against the opening spread · <b>{BREAK_EVEN}%</b> is break-even at -110</span>
         <span className="sl-dot">·</span>
         <span>tap a team name for its roster &amp; averages</span>
       </div>

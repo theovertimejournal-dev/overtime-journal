@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Pill } from '../common/Pill';
 import { NBATeamColumn } from './NBATeamColumn';
-import { NBAEdgeSignals } from './NBAEdgeSignals';
+import { NBAEdgeSignals, VerdictBar } from './NBAEdgeSignals';
 import { supabase } from '../../lib/supabase';
 
 const CONFIDENCE_COLORS = { SHARP: "#ef4444", LEAN: "#f59e0b", INFO: "#6b7280" };
@@ -592,37 +592,21 @@ export function NBAGameCard({ game, isExpanded, onToggle, betLog, onLogBet, user
           )}
         </div>
 
-        {/* v2 badge strip — Kelly stake size + SU/ML archetype (always visible) */}
-        {(stakePct > 0 || suStyle || warnTags.length > 0) && (
-          <div style={{ display: "flex", gap: 6, marginTop: 10, flexWrap: "wrap", alignItems: "center" }}>
-            {warnTags.map(label => (
-              <span key={label} style={chip("rgba(239,68,68,0.12)", "rgba(239,68,68,0.45)", "#ef4444")}>
-                ⚠️ {label}
-              </span>
-            ))}
-            {stakePct > 0 && (
-              <span
-                style={chip("rgba(34,197,94,0.10)", "rgba(34,197,94,0.35)", "#22c55e")}
-                title={stakeNote || "Fractional-Kelly suggested size as % of your OTJ Bucks roll"}
-              >
-                🎯 SIZE {(stakePct * 100).toFixed(1)}%
-              </span>
-            )}
-            {suStyle && (
-              <span
-                style={chip(
-                  `color-mix(in srgb, ${suStyle.color} 12%, transparent)`,
-                  `color-mix(in srgb, ${suStyle.color} 40%, transparent)`,
-                  suStyle.color
-                )}
-                title={suMl.note || ""}
-              >
-                {suStyle.emoji} {suStyle.label}
-                {suMl.archetype ? ` · ${suMl.archetype}` : ""}
-              </span>
-            )}
-          </div>
-        )}
+        {/* Reconciled verdict strip — one read per market (spread / ML / total),
+            with PASS shown when the signals for a market disagree. Replaces the
+            old pile of chips where a red CHALK TRAP and a green VALUE could sit
+            side by side pointing opposite ways. Kelly SIZE still rides along. */}
+        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <VerdictBar game={game} />
+          {stakePct > 0 && (
+            <span
+              style={chip("rgba(34,197,94,0.10)", "rgba(34,197,94,0.35)", "#22c55e")}
+              title={stakeNote || "Fractional-Kelly suggested size as % of your OTJ Bucks roll"}
+            >
+              🎯 SIZE {(stakePct * 100).toFixed(1)}%
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Expanded content */}
@@ -747,11 +731,11 @@ export function NBAGameCard({ game, isExpanded, onToggle, betLog, onLogBet, user
             );
           })()}
 
-          {/* Edge signals */}
+          {/* The Read — signals grouped & reconciled into one verdict per market */}
           {edge.signals?.length > 0 && (
             <div style={{ marginTop: 14 }}>
-              <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", marginBottom: 6, textTransform: "uppercase" }}>Edge Signals</div>
-              <NBAEdgeSignals signals={edge.signals} ouLean={edge.ou_lean} />
+              <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", marginBottom: 6, textTransform: "uppercase" }}>The Read</div>
+              <NBAEdgeSignals game={game} />
             </div>
           )}
 

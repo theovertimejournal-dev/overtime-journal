@@ -1,10 +1,13 @@
-# railway.toml — tells Railway how to build and run the server
+# railway.toml — shared by BOTH Railway services, so each command works out which one it is:
+#   python worker  (root /python) has otj_prechecks_worker.py
+#   game server    (root /server) has neither that file nor a nested server/ folder
+#   whole repo     (no root set)  has a server/ folder
 [build]
 builder = "nixpacks"
-buildCommand = "if [ -d server ]; then cd server && npm install; else echo 'OTJ worker - no build'; fi"
+buildCommand = "if [ -f otj_prechecks_worker.py ]; then echo 'OTJ worker - no build'; elif [ -d server ]; then cd server && npm install; else npm install; fi"
 
 [deploy]
-startCommand = "if [ -d server ]; then cd server && npm start; else /opt/venv/bin/python otj_prechecks_worker.py; fi"
+startCommand = "if [ -f otj_prechecks_worker.py ]; then /opt/venv/bin/python otj_prechecks_worker.py; elif [ -d server ]; then cd server && npm start; else npm start; fi"
 restartPolicyType = "on_failure"
 restartPolicyMaxRetries = 3
 

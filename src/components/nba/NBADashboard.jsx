@@ -223,7 +223,10 @@ export default function NBADashboard({ user, profile }) {
  const sorted = [...(slate?.games || [])].sort((a, b) => sortBy === "score" ? Math.abs(b.edge?.score || 0) - Math.abs(a.edge?.score || 0) : 0);
 
   const sharpConf = sorted.filter(g => g.edge?.confidence === "SHARP");
-  const parlay = buildParlay(sorted, topProps);
+  // Hidden: it picks its own legs from the raw model lean, so it could back the
+  // opposite side of the card. Turn on only after it uses reconcileVerdicts().
+  const SHOW_PARLAY = false;
+  const parlay = SHOW_PARLAY ? buildParlay(sorted, topProps) : null;
   const { game: freeGame, tier: freeTier } = getFreeGame(sorted, today);
 
   useEffect(() => {

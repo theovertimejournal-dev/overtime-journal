@@ -112,6 +112,11 @@ export function reconcileVerdicts(game) {
   if (isInfo && spread.verdict !== "PASS") {
     spread = { verdict: "PASS", pick: null, infoOnly: true, note: spread.pick };
   }
+  // The model leans one side and the spread signal says the other: that's a split,
+  // not a pick. Same rule in python/otj_verdicts.py (Discord), keep them in step.
+  else if (spread.verdict !== "PASS" && lean && spread.favors && spread.favors !== lean) {
+    spread = { verdict: "PASS", pick: null, conflict: true, note: spread.pick };
+  }
   spread.reasons = byBet.spread;
   spread.context = byBet.context;
 
@@ -258,7 +263,7 @@ export function NBAEdgeSignals({ game }) {
         title="🏀 SPREAD"
         r={v.spread}
         context={v.spread.context}
-        passLine={v.spread.infoOnly ? `Signals point to ${v.spread.note}, but the model rates this game INFO, so it's not a play.` : v.spread.soft ? "Model leans a side but the number is fair — no spread value." : "No spread edge at this number."}
+        passLine={v.spread.conflict ? `Model leans ${game?.edge?.lean}, but the spread signal says ${v.spread.note}. They disagree, so it's not a play.` : v.spread.infoOnly ? `Signals point to ${v.spread.note}, but the model rates this game INFO, so it's not a play.` : v.spread.soft ? "Model leans a side but the number is fair — no spread value." : "No spread edge at this number."}
       />
       <MarketBlock title="💰 MONEYLINE" r={v.ml} passLine={mlPass} />
       <MarketBlock title="📊 TOTAL" r={v.total} passLine="No total lean." />

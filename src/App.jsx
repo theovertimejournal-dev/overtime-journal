@@ -24,6 +24,7 @@ import LeaderboardPage from './pages/LeaderboardPage';
 import DailyNewspaper from './pages/DailyNewspaper';
 import PokerLobby from './pages/PokerLobby';
 import PokerTable from './pages/PokerTable';
+import KitchenPage from './pages/KitchenPage';
 import BlackjackLobby from './pages/BlackjackLobby';
 import BlackjackTable from './pages/BlackjackTable';
 
@@ -685,6 +686,7 @@ function PokerLobbyWithNav({ user, profile }) {
       user={user}
       profile={profile}
       userBucks={profile?.bankroll ?? 10000}
+      onOpenKitchen={() => navigate("/poker/kitchen")}
       onEnterTable={(room, tableState) => navigate(
         `/poker/table/${room.id || room.roomId}`,
         { state: tableState }
@@ -906,6 +908,11 @@ export default function App() {
             <Route path="/poker/table/:roomId" element={
               <ProtectedRoute user={user} authChecked={authChecked}>
                 <PokerTable />
+              </ProtectedRoute>
+            } />
+            <Route path="/poker/kitchen/:code?" element={
+              <ProtectedRoute user={user} authChecked={authChecked}>
+                <KitchenPage ready={Boolean(profile?.username)} />
               </ProtectedRoute>
             } />
             <Route path="/blackjack" element={

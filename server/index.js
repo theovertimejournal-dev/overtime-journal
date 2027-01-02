@@ -4,6 +4,17 @@ const { Server } = require("colyseus");
 const { ArcadeRoom }    = require("./rooms/ArcadeRoom");
 const { PokerRoom }     = require("./rooms/PokerRoom");
 const { BlackjackRoom } = require("./rooms/BlackjackRoom");
+const { KitchenRoom }   = require("./rooms/KitchenRoom");
+const { createWallet }  = require("./lib/wallet");
+const { createClient }  = require("@supabase/supabase-js");
+
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
+KitchenRoom.wallet   = createWallet(supabase);
+KitchenRoom.identify = async (token) => {
+  if (typeof token !== "string") return null;
+  const { data, error } = await supabase.auth.getUser(token);
+  return error ? null : data.user.id;
+};
 
 const app  = express();
 const port = process.env.PORT || 2567;
@@ -56,6 +67,7 @@ gameServer.define("hr_derby",        ArcadeRoom).filterBy(["gameType"]);
 gameServer.define("hockey_shootout", ArcadeRoom).filterBy(["gameType"]);
 gameServer.define("football",        ArcadeRoom).filterBy(["gameType"]);
 gameServer.define("poker",           PokerRoom).filterBy(["tier"]);
+gameServer.define("kitchen",         KitchenRoom);
 gameServer.define("blackjack",       BlackjackRoom).filterBy(["tier"]);
 
 httpServer.listen(port, () => {

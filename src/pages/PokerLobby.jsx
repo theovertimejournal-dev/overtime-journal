@@ -129,7 +129,7 @@ function TierCard({ tier, selected, onClick }) {
 }
 
 // ─── Main component ───────────────────────────────────────────────────────────
-export default function PokerLobby({ userBucks = 12450, onEnterTable, user, profile }) {
+export default function PokerLobby({ userBucks = 12450, onEnterTable, onOpenKitchen, user, profile }) {
   const [rooms, setRooms] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedTier, setSelectedTier] = useState("regular");
@@ -306,6 +306,15 @@ export default function PokerLobby({ userBucks = 12450, onEnterTable, user, prof
         </div>
       )}
 
+      {/* The 3D table */}
+      <button style={styles.kitchen} onClick={onOpenKitchen}>
+        <img src="/back-kitchen/door.webp" alt="" style={styles.kitchenArt} />
+        <span style={styles.kitchenText}>
+          <span style={styles.kitchenTitle}>The Back Kitchen</span>
+          <span>3D poker with friends. Invite only, 2 to 4 players.</span>
+        </span>
+      </button>
+
       {/* Tier selector */}
       <div style={styles.section}>
         <p style={styles.sectionLabel}>Choose tier</p>
@@ -478,6 +487,25 @@ const styles = {
     display: "inline-block",
     animation: "spin 0.8s linear infinite",
   },
+
+  kitchen: {
+    display: "block",
+    width: "100%",
+    padding: 0,
+    marginBottom: 24,
+    border: "none",
+    borderRadius: 14,
+    overflow: "hidden",
+    background: "#1a0f0a",
+    color: "#f6efdc",
+    fontFamily: "inherit",
+    fontSize: 14,
+    textAlign: "left",
+    cursor: "pointer",
+  },
+  kitchenArt: { display: "block", width: "100%", aspectRatio: "16 / 8", objectFit: "cover" },
+  kitchenText: { display: "flex", flexDirection: "column", gap: 2, padding: "12px 16px 14px" },
+  kitchenTitle: { fontSize: 20, fontWeight: 700 },
 
   section: {
     marginBottom: 24,

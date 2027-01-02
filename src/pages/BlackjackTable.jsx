@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Client } from 'colyseus.js';
 import { supabase } from '../lib/supabase';
+import { loginToken } from '../lib/loginToken';
 import { AvatarMini } from '../components/common/AvatarSystem';
 
 const COLYSEUS_URL = import.meta.env.VITE_COLYSEUS_URL || 'wss://overtime-journal-server.up.railway.app';
@@ -1396,7 +1397,7 @@ export default function BlackjackTable() {
 
     async function connect() {
       try {
-        const joinOpts = { userId, username, avatar: { config: avatarConfig }, buyIn };
+        const joinOpts = { token: await loginToken(), avatar: { config: avatarConfig }, buyIn };
         let room;
 
         if (roomId) {
@@ -1567,6 +1568,10 @@ export default function BlackjackTable() {
 
         room.onLeave(code => {
           if (!mounted || leaveCalledRef.current) return;
+          if (code === 4001) {
+            setError('You opened this table in another window, so this one is closed.');
+            return;
+          }
           if (code !== 1000) {
             retries++;
             if (retries <= MAX_RETRIES) {

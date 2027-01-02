@@ -8,6 +8,7 @@
 const { Room, ServerError } = require("colyseus");
 const { determineWinners, createDeck, shuffleDeck } = require("./pokerEval");
 const { createWallet } = require("../lib/wallet");
+const { createIdentify } = require("../lib/identify");
 const { createClient } = require("@supabase/supabase-js");
 
 // Supabase server-side client (use service role key for server operations)
@@ -968,10 +969,6 @@ class PokerRoom extends Room {
 
 // Who is this, and where are their Bucks? The tests plug in pretend ones.
 PokerRoom.wallet = createWallet(supabase);
-PokerRoom.identify = async (token) => {
-    if (typeof token !== "string") return null;
-    const { data, error } = await supabase.auth.getUser(token);
-    return error ? null : data.user.id;
-};
+PokerRoom.identify = createIdentify(supabase);
 
 module.exports = { PokerRoom, TIME };

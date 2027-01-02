@@ -1,37 +1,14 @@
 // Run with: cd server && npm test   (needs `npm install` in the main folder too, for the browser client)
-const test = require("node:test"), assert = require("node:assert"), http = require("http"), Module = require("module");
+const test = require("node:test"), assert = require("node:assert"), http = require("http"), { pretendSupabase } = require("./pretendSupabase");
 
-// ── A pretend Supabase. Login tokens are simply "token-<user id>". ──────────
 const profiles = {}, ledger = [];
 const START = 20000;
 for (const n of ["ann", "bob", "cat", "dan", "eve", "fay"]) profiles[n] = { username: n, bankroll: START };
 profiles.poor = { username: "poor", bankroll: 100 };
-const supabase = {
-    auth: { getUser: async (t) => (t.startsWith("token-") ? { data: { user: { id: t.slice(6) } }, error: null } : { data: {}, error: { message: "bad token" } }) },
-    from() {
-        const where = [];
-        let patch = null;
-        const run = async () => {
-            await new Promise((r) => setTimeout(r, Math.random() * 4));
-            const hit = Object.entries(profiles).filter(([id, p]) => where.every(([k, v]) => (k === "user_id" ? id : p[k]) === v));
-            return { data: hit.map(([, p]) => ({ ...Object.assign(p, patch) })), error: null };
-        };
-        const q = {
-            select: () => q, update: (x) => { patch = x; return q; },
-            eq: (k, v) => { where.push([k, v]); return q; }, is: (k, v) => q.eq(k, v),
-            single: async () => { const { data } = await run(); return data[0] ? { data: data[0], error: null } : { data: null, error: { code: "PGRST116" } }; },
-            insert: async (row) => { ledger.push(row); return { error: null }; },
-            then: (ok, no) => run().then(ok, no),
-        };
-        return q;
-    },
-};
-const load = Module._load;
-Module._load = (name, ...rest) => (name === "@supabase/supabase-js" ? { createClient: () => supabase } : load(name, ...rest));
+pretendSupabase(profiles, ledger);
 const { Server } = require("colyseus");
 const { Client } = require("colyseus.js");
 const { PokerRoom, TIME } = require("../rooms/PokerRoom");
-Module._load = load;
 console.log = () => {};
 
 const NORMAL = { turn: 30, showdown: 40, foldedOut: 30, seatHold: 400 };

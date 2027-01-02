@@ -6,6 +6,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Client } from 'colyseus.js';
 import { supabase } from '../lib/supabase';
+import { loginToken } from '../lib/loginToken';
 
 const COLYSEUS_URL = import.meta.env.VITE_COLYSEUS_URL || 'wss://overtime-journal-server.up.railway.app';
 const FONT = "'JetBrains Mono','SF Mono',monospace";
@@ -57,7 +58,7 @@ export default function BlackjackLobby({ user, profile, onEnterTable }) {
     setLoading(true);
     try {
       const c = new Client(COLYSEUS_URL);
-      const room = await c.joinById(roomId, { userId: profile.user_id, username: profile.username, avatar: { config: profile.avatar_config }, buyIn: b });
+      const room = await c.joinById(roomId, { token: await loginToken(), avatar: { config: profile.avatar_config }, buyIn: b });
       onEnterTable(room, { tier: t, buyIn: b, userId: profile.user_id, username: profile.username, avatarConfig: profile.avatar_config });
     } catch (err) { setStatus({ type: 'error', msg: `Couldn't join: ${err.message}` }); setLoading(false); }
   }
@@ -67,7 +68,7 @@ export default function BlackjackLobby({ user, profile, onEnterTable }) {
     setLoading(true); setStatus(null);
     try {
       const c = new Client(COLYSEUS_URL);
-      const opts = { userId: profile.user_id, username: profile.username, avatar: { config: profile.avatar_config }, buyIn, tier: selectedTier };
+      const opts = { token: await loginToken(), avatar: { config: profile.avatar_config }, buyIn, tier: selectedTier };
       // joinOrCreate with filterBy(['tier']) on server handles matching automatically
       const room = await c.joinOrCreate('blackjack', opts);
       onEnterTable(room, { tier: selectedTier, buyIn, userId: profile.user_id, username: profile.username, avatarConfig: profile.avatar_config });

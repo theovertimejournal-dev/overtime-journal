@@ -17,6 +17,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Client } from 'colyseus.js';
 import { AvatarMini } from '../components/common/AvatarSystem';
+import { loginToken } from '../lib/loginToken';
 
 const FONT = "'JetBrains Mono','SF Mono',monospace";
 const COLYSEUS_URL = 'wss://overtime-journal-production.up.railway.app';
@@ -537,7 +538,7 @@ export default function PokerTable() {
     async function connect() {
       try {
         let room;
-        const joinOptions = { userId, username, avatar: { config: avatarConfig }, buyIn };
+        const joinOptions = { token: await loginToken(), avatar: { config: avatarConfig } };
 
         if (roomIdFromUrl) {
           // Came from lobby — join the exact room that was created
@@ -634,12 +635,15 @@ export default function PokerTable() {
           if (!mounted) return;
           setConnected(false);
           roomRef.current = null;
-          if (code !== 1000 && !leaveCalledRef.current) setError('Disconnected from server');
+          if (code === 1000 || leaveCalledRef.current) return;
+          setError(code === 4001
+            ? 'You opened this table in another window, so this one is closed.'
+            : 'Connection lost. Refresh the page within a minute to keep your seat.');
         });
 
       } catch (err) {
         console.error('Colyseus connection error:', err);
-        if (mounted) setError('Failed to connect to poker server');
+        if (mounted) setError(err?.code === 401 || err?.code === 403 ? err.message : 'Failed to connect to poker server');
       }
     }
 

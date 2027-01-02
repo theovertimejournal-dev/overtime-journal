@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { Client } from "colyseus.js";
 import { client } from "../lib/colyseusClient";
+import { loginToken } from "../lib/loginToken";
 
 const COLYSEUS_URL = import.meta.env.VITE_COLYSEUS_URL;
 
@@ -23,7 +24,7 @@ const TIERS = {
     color: "#60a5fa",
     badge: "🔵",
   },
-  highroller: {
+  high_roller: { // same names as TIERS in server/rooms/PokerRoom.js
     label: "High Roller",
     blinds: "100 / 200",
     min: 5000,
@@ -163,8 +164,7 @@ export default function PokerLobby({ userBucks = 12450, onEnterTable, user, prof
       const joinClient = new Client(COLYSEUS_URL);
       const joinOpts = {
         tier: selectedTier,
-        userId: user?.id,
-        username: profile?.username,
+        token: await loginToken(),
         avatar: { config: profile?.avatar_config },
       };
       // Always prefer joining an existing open table
@@ -189,8 +189,7 @@ export default function PokerLobby({ userBucks = 12450, onEnterTable, user, prof
       const joinClient = new Client(COLYSEUS_URL);
       const roomTier = rooms.find(r => r.roomId === roomId)?.metadata?.tier || selectedTier;
       const room = await joinClient.joinById(roomId, {
-        userId: user?.id,
-        username: profile?.username,
+        token: await loginToken(),
         avatar: { config: profile?.avatar_config },
       });
       setStatus(null);
@@ -202,7 +201,7 @@ export default function PokerLobby({ userBucks = 12450, onEnterTable, user, prof
         avatarConfig: profile?.avatar_config,
       });
     } catch (e) {
-      setStatus({ type: "error", msg: "Seat taken — try another table." });
+      setStatus({ type: "error", msg: e.code === 401 ? e.message : "Seat taken — try another table." });
     }
   }
 
@@ -220,8 +219,7 @@ export default function PokerLobby({ userBucks = 12450, onEnterTable, user, prof
       const target = allRooms.find(r => r.metadata?.roomCode === code);
       if (!target) { setStatus({ type: "error", msg: `Room "${code}" not found.` }); return; }
       const room = await joinClient.joinById(target.roomId, {
-        userId: user?.id,
-        username: profile?.username,
+        token: await loginToken(),
         avatar: { config: profile?.avatar_config },
       });
       setStatus(null);
@@ -234,7 +232,7 @@ export default function PokerLobby({ userBucks = 12450, onEnterTable, user, prof
       });
     } catch (e) {
       console.error("JoinByCode error:", e);
-      setStatus({ type: "error", msg: `Room "${code}" not found.` });
+      setStatus({ type: "error", msg: e.code === 401 ? e.message : `Room "${code}" not found.` });
     }
   }
 
@@ -246,6 +244,8 @@ export default function PokerLobby({ userBucks = 12450, onEnterTable, user, prof
       const room = await joinClient.create("poker", {
         tier: selectedTier,
         tableName: name,
+        token: await loginToken(),
+        avatar: { config: profile?.avatar_config },
       });
       setStatus(null);
       onEnterTable?.(room, {
@@ -256,7 +256,7 @@ export default function PokerLobby({ userBucks = 12450, onEnterTable, user, prof
         avatarConfig: profile?.avatar_config,
       });
     } catch (e) {
-      setStatus({ type: "error", msg: "Couldn't create room." });
+      setStatus({ type: "error", msg: e.code === 401 ? e.message : "Couldn't create room." });
     }
   }
 

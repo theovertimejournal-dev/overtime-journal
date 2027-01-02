@@ -5,8 +5,9 @@
  * Full game loop: blinds → deal → preflop → flop → turn → river → showdown
  */
 
-const { Room } = require("colyseus");
-const { evaluateBest, determineWinners, createDeck, shuffleDeck, handToString } = require("./pokerEval");
+const { Room, ServerError } = require("colyseus");
+const { determineWinners, createDeck, shuffleDeck } = require("./pokerEval");
+const { createWallet } = require("../lib/wallet");
 const { createClient } = require("@supabase/supabase-js");
 
 // Supabase server-side client (use service role key for server operations)
@@ -23,17 +24,23 @@ const TIERS = {
 };
 
 const MAX_SEATS = 6;
-const TURN_TIME = 30; // seconds
-const SHOWDOWN_PAUSE = 9000; // ms between hands — long enough to read the board & shown hands
+const REPLACED = 4001; // close code: the same player opened the table somewhere else
+
+const TIME = {
+    turn: 30,           // seconds to act
+    showdown: 9000,     // ms between hands — long enough to read the board & shown hands
+    foldedOut: 2000,    // ms before the next hand when everyone else folded
+    seatHold: 60000,    // ms a dropped player keeps their seat
+};
 const RAKE_PCT = 0.05;
 const RAKE_CAP = 250;
-const DISCONNECT_RESERVE = 60000; // 60 seconds
-
 class PokerRoom extends Room {
 
     onCreate(options) {
         this.tier = options.tier || "regular";
-        this.config = TIERS[this.tier] || TIERS.regular;
+        // Refuse a tier we don't know, so a typo can't quietly open the wrong stakes.
+        if (!Object.hasOwn(TIERS, this.tier)) throw new ServerError(400, "Unknown table tier.");
+        this.config = TIERS[this.tier];
         this.tableName = options.tableName || "OTJ Table";
         this.isPrivate = options.isPrivate || false;
         this.roomCode = options.roomCode || this.generateRoomCode();
@@ -44,6 +51,7 @@ class PokerRoom extends Room {
             tier: this.tier,
             roomCode: this.roomCode,
             tableName: this.tableName,
+            blinds: this.config.blinds.join(" / "),
         });
 
         // Game state
@@ -52,46 +60,52 @@ class PokerRoom extends Room {
         this.deck = [];
         this.communityCards = [];
         this.pot = 0;
-        this.sidePots = [];
+        this.goneBets = []; // bets left in the pot by players who folded and left: { userId, amount }
+        this.contested = false; // did the last hand reach a real showdown?
         this.phase = "waiting"; // waiting/preflop/flop/turn/river/showdown
         this.dealerSeat = -1;
         this.currentTurn = -1;
         this.handNumber = 0;
         this.minRaise = this.config.blinds[1]; // big blind
-        this.lastRaise = 0;
         this.turnTimer = null;
         this.chatLog = [];
         this.rakeCollected = 0;
 
-        // Disconnect tracking
-        this.disconnectTimers = new Map(); // sessionId -> timer
+        this.closing = false;
+        this.pending = new Set(); // users whose Bucks are being moved right now
+        this.unfinished = new Set(); // payments the room must see through before it closes
 
-        // Message handlers
-        this.onMessage("sit_down", (client, data) => this.handleSitDown(client, data));
-        this.onMessage("stand_up", (client) => this.handleStandUp(client));
-        this.onMessage("fold", (client) => this.handleAction(client, "fold"));
-        this.onMessage("check", (client) => this.handleAction(client, "check"));
-        this.onMessage("call", (client) => this.handleAction(client, "call"));
-        this.onMessage("raise", (client, data) => this.handleAction(client, "raise", data.amount));
-        this.onMessage("all_in", (client) => this.handleAction(client, "all_in"));
-        this.onMessage("chat", (client, data) => this.handleChat(client, data));
-        this.onMessage("add_chips", (client, data) => this.handleAddChips(client, data));
-        this.onMessage("emoji_reaction", (client, data) => {
+        // Message handlers. Anything a browser sends can be malformed, so one bad
+        // message must never be able to take the table down.
+        const on = (type, fn) => this.onMessage(type, (client, data) =>
+            this.track((async () => fn(client, data && typeof data === "object" ? data : {}))().catch((err) => {
+                console.error(`PokerRoom ${type}:`, err.message);
+                client.send("error", { message: "That didn't go through. Try again." });
+            })));
+        on("sit_down", (client, data) => this.handleSitDown(client, data));
+        on("stand_up", (client) => this.handleStandUp(client));
+        on("fold", (client) => this.handleAction(client, "fold"));
+        on("check", (client) => this.handleAction(client, "check"));
+        on("call", (client) => this.handleAction(client, "call"));
+        on("raise", (client, data) => this.handleAction(client, "raise", data.amount));
+        on("all_in", (client) => this.handleAction(client, "all_in"));
+        on("chat", (client, data) => this.handleChat(client, data));
+        on("add_chips", (client, data) => this.handleAddChips(client, data));
+        on("emoji_reaction", (client, data) => {
             const fromSeat = this.findSeatBySession(client.sessionId);
             if (fromSeat === null) return;
             const { toSeat, emoji } = data;
             // Validate: target seat must exist and be occupied
-            if (toSeat === undefined || toSeat === fromSeat || !this.seats[toSeat]) return;
+            if (!Number.isInteger(toSeat) || toSeat === fromSeat || !this.seats[toSeat]) return;
             // Whitelist safe emojis only
             const allowed = ['🥧','💸','😡','😂','👏','💀','🔥','🥶'];
             if (!allowed.includes(emoji)) return;
-            const fromUsername = this.seats[fromSeat]?.username || 'Someone';
             // Broadcast to all clients so everyone sees the animation
             this.broadcast("emoji_reaction", {
                 fromSeat,
                 toSeat,
                 emoji,
-                fromUsername,
+                fromUsername: this.seats[fromSeat].username,
             });
         });
 
@@ -119,150 +133,146 @@ class PokerRoom extends Room {
 
     // ── Player Join/Leave ───────────────────────────────────────────────────
 
-    onJoin(client, options) {
-        console.log(`  → ${options.username || client.sessionId} joined ${this.tableName}`);
+    // The browser hands over its login token and Supabase says who that is.
+    // A user id or name sent by the browser is never trusted.
+    async onAuth(client, options) {
+        const userId = await PokerRoom.identify(options && options.token);
+        if (!userId) throw new ServerError(401, "Refresh the page and sign in again to play.");
+        const profile = await PokerRoom.wallet.read(userId);
+        if (!profile) throw new ServerError(403, "Finish setting up your profile first.");
+        return { userId, username: profile.username || "Player" };
+    }
+
+    onJoin(client, options, auth) {
         // Cancel idle timer — someone is here
-        // Notify chat
-        setTimeout(() => this.systemMessage(`${options.username || "Player"} joined the table`), 100);
         if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
-        
-        // Store user info on the client
+
         client.userData = {
-            userId: options.userId || client.sessionId,
-            username: options.username || "Player",
+            userId: auth.userId,
+            username: auth.username,
             avatar: options.avatar || { base: "rookie" },
         };
 
-        // Add as spectator initially
-        this.spectators.set(client.sessionId, {
-            userId: client.userData.userId,
-            username: client.userData.username,
-        });
+        // Coming back? Hand them the seat they already have.
+        const seat = this.seats.findIndex(s => s && s.userId === auth.userId);
+        const returning = seat !== -1;
+        if (returning) {
+            const player = this.seats[seat];
+            clearTimeout(player.holdTimer);
+            player.sessionId = client.sessionId;
+            player.connected = true;
+            player.leaving = false;
+        } else {
+            this.spectators.set(client.sessionId, { userId: auth.userId, username: auth.username });
+        }
 
-        // Send full game state
-        client.send("game_state", this.getGameState(client));
+        // One connection per player per table: the newest one wins.
+        let replaced = false;
+        for (const other of [...this.clients]) {
+            if (other !== client && other.userData && other.userData.userId === auth.userId) {
+                replaced = true;
+                other.leave(REPLACED);
+            }
+        }
+
+        if (returning) {
+            this.broadcastState();
+            this.tryStartNewHand();
+        } else {
+            client.send("game_state", this.getGameState(client));
+        }
+        if (!returning && !replaced) {
+            console.log(`  → ${auth.username} joined ${this.tableName}`);
+            setTimeout(() => this.systemMessage(`${auth.username} joined the table`), 100);
+        }
 
         // Broadcast updated spectator count
         this.broadcastTableInfo();
     }
 
     onLeave(client, consented) {
-        const seat = this.findSeatBySession(client.sessionId);
+        this.spectators.delete(client.sessionId);
 
+        // When the room itself is closing, onDispose settles everybody up.
+        const seat = this.closing ? null : this.findSeatBySession(client.sessionId);
         if (seat !== null) {
             if (consented) {
-                // Clean leave — return chips
-                this.playerStandUp(seat, client);
+                this.playerStandUp(seat);
             } else {
-                // Disconnect — start reserve timer
-                this.seats[seat].status = "disconnected";
+                // Dropped: they keep their cards and their seat for a while. If it's
+                // their turn the clock keeps running, and folds for them at zero.
+                const player = this.seats[seat];
+                player.connected = false;
+                player.holdTimer = setTimeout(() => {
+                    if (this.seats[seat] === player && !player.connected) this.playerStandUp(seat);
+                }, TIME.seatHold);
                 this.broadcastState();
-
-                // Auto-fold if it's their turn
-                if (this.currentTurn === seat && this.phase !== "waiting" && this.phase !== "showdown") {
-                    this.executeAction(seat, "fold");
-                }
-
-                // Reserve seat for 60 seconds
-                const timer = setTimeout(() => {
-                    if (this.seats[seat] && this.seats[seat].sessionId === client.sessionId) {
-                        this.playerStandUp(seat);
-                        this.disconnectTimers.delete(client.sessionId);
-                    }
-                }, DISCONNECT_RESERVE);
-
-                this.disconnectTimers.set(client.sessionId, timer);
             }
         }
-
-        this.spectators.delete(client.sessionId);
         this.broadcastTableInfo();
 
-        // If only 1 or 0 seated players remain mid-hand, reset to waiting
-        const seatedCount = this.seats.filter(s => s !== null).length;
-        if (seatedCount < 2 && this.phase !== 'waiting') {
-            this.clearTurnTimer();
-            this.phase = 'waiting';
-            this.communityCards = [];
-            this.pot = 0;
-            this.sidePots = [];
-            // Return pot chips to remaining player if any
-            const lastSeat = this.seats.findIndex(s => s !== null);
-            if (lastSeat !== -1 && this.pot > 0) {
-                this.seats[lastSeat].chips += this.pot;
-                this.pot = 0;
-            }
-            this.broadcastState();
-            this.systemMessage('Waiting for more players...');
-        }
-
         // Restart idle timer if room is now empty
-        const hasClients = this.clients.length > 1;
-        if (!hasClients) this.resetIdleTimer();
+        if (!this.clients.length) this.resetIdleTimer();
     }
 
     // ── Sit Down / Stand Up ─────────────────────────────────────────────────
 
+    track(promise) {
+        this.unfinished.add(promise);
+        promise.finally(() => this.unfinished.delete(promise));
+    }
+
+    // Takes Bucks out of a player's bankroll, one payment at a time per player.
+    async pay(client, amount, type, note) {
+        const { userId } = client.userData;
+        if (this.pending.has(userId)) return false;
+        this.pending.add(userId);
+        try {
+            const paid = await PokerRoom.wallet.take(userId, amount, type, note);
+            if (!paid.ok) client.send("error", { message: `Not enough OTJ Bucks (need ${amount}, have ${paid.bank})` });
+            return paid.ok;
+        } finally {
+            this.pending.delete(userId);
+        }
+    }
+
     async handleSitDown(client, { seatIndex, buyIn }) {
-        if (seatIndex < 0 || seatIndex >= MAX_SEATS) return;
-        if (this.seats[seatIndex] !== null) {
-            client.send("error", { message: "Seat is taken" });
+        const { userId, username, avatar } = client.userData;
+        if (!Number.isInteger(seatIndex) || seatIndex < 0 || seatIndex >= MAX_SEATS) return;
+
+        const problem = () => {
+            if (this.seats.some(s => s && s.userId === userId)) return "Already seated";
+            if (this.seats[seatIndex] !== null) return "Seat is taken";
+            return null;
+        };
+        if (problem()) {
+            client.send("error", { message: problem() });
             return;
         }
 
         // Validate buy-in range
-        if (buyIn < this.config.minBuy || buyIn > this.config.maxBuy) {
+        if (!Number.isInteger(buyIn) || buyIn < this.config.minBuy || buyIn > this.config.maxBuy) {
             client.send("error", { message: `Buy-in must be ${this.config.minBuy}-${this.config.maxBuy}` });
             return;
         }
 
-        // Check if already seated
-        if (this.findSeatBySession(client.sessionId) !== null) {
-            client.send("error", { message: "Already seated" });
-            return;
-        }
-
         // Deduct buy-in from Supabase bankroll before seating
-        try {
-            const { data: profile } = await supabase
-                .from('profiles')
-                .select('bankroll')
-                .eq('user_id', client.userData.userId)
-                .single();
+        if (!(await this.pay(client, buyIn, "poker_buyin", `Poker buy-in (${this.tier} table — ${this.tableName})`))) return;
 
-            if (!profile || profile.bankroll < buyIn) {
-                client.send("error", { message: `Not enough OTJ Bucks (need ${buyIn}, have ${profile?.bankroll ?? 0})` });
-                return;
-            }
-
-            const { error } = await supabase
-                .from('profiles')
-                .update({ bankroll: profile.bankroll - buyIn })
-                .eq('user_id', client.userData.userId);
-
-            if (error) throw error;
-
-            try {
-                await supabase.from('bucks_ledger').insert({
-                    user_id: client.userData.userId,
-                    type: 'poker_buyin',
-                    amount: -buyIn,
-                    balance_after: profile.bankroll - buyIn,
-                    note: `Poker buy-in (${this.tier} table — ${this.tableName})`,
-                });
-            } catch (_) {}
-
-        } catch (err) {
-            console.error('Sit down Supabase error:', err);
-            client.send("error", { message: "Failed to deduct bucks. Try again." });
+        // Paying took a moment, so look again before handing over the seat.
+        const here = this.clients.includes(client);
+        if (this.closing || !here || problem()) {
+            const why = problem();
+            await PokerRoom.wallet.give(userId, buyIn, "poker_cashout", "Poker buy-in returned");
+            if (here && why) client.send("error", { message: why });
             return;
         }
 
         this.seats[seatIndex] = {
             sessionId: client.sessionId,
-            userId: client.userData.userId,
-            username: client.userData.username,
-            avatar: client.userData.avatar,
+            userId,
+            username,
+            avatar,
             chips: buyIn,
             holeCards: [],
             currentBet: 0,
@@ -270,19 +280,17 @@ class PokerRoom extends Room {
             status: "sitting_out",
             lastAction: null,
             isDealer: false,
+            connected: true,
+            leaving: false,
+            holdTimer: null,
         };
 
         // Remove from spectators
         this.spectators.delete(client.sessionId);
 
-        console.log(`  🪑 ${client.userData.username} sat at seat ${seatIndex} (${buyIn} chips deducted from bankroll)`);
+        console.log(`  🪑 ${username} sat at seat ${seatIndex} (${buyIn} chips deducted from bankroll)`);
 
-        this.broadcast("player_joined", {
-            seat: seatIndex,
-            username: client.userData.username,
-            avatar: client.userData.avatar,
-            chips: buyIn,
-        });
+        this.broadcast("player_joined", { seat: seatIndex, username, avatar, chips: buyIn });
 
         this.broadcastState();
         this.tryStartNewHand();
@@ -291,70 +299,81 @@ class PokerRoom extends Room {
     handleStandUp(client) {
         const seat = this.findSeatBySession(client.sessionId);
         if (seat === null) return;
-        this.playerStandUp(seat, client);
+        this.playerStandUp(seat);
     }
 
-    playerStandUp(seat, client = null) {
+    playerStandUp(seat) {
         const player = this.seats[seat];
-        if (!player) return;
 
-        const chips = player.chips;
-        const username = player.username;
-
-        // If in a hand and not folded, fold first
-        if (this.phase !== "waiting" && player.status === "active") {
-            this.executeAction(seat, "fold");
+        // All in: their chips are still being played for, so the seat stays
+        // until the hand is over and they get whatever it wins them.
+        if (this.handRunning() && player.status === "allin") {
+            player.leaving = true;
+            this.broadcastState();
+            return;
         }
 
-        // Return chips to bankroll via Supabase
-        this.returnChipsToBank(player.userId, chips, player.username);
+        const wasTurn = this.handRunning() && this.currentTurn === seat;
+        const wasIn = this.handRunning() && player.status === "active";
+        if (this.handRunning() && player.totalBetThisHand > 0) {
+            this.goneBets.push({ userId: player.userId, amount: player.totalBetThisHand });
+        }
+        this.cashOut(seat);
 
+        // Leaving in the middle of a hand is a fold.
+        if (wasIn && (wasTurn || this.getActivePlayers().length === 1)) this.nextToAct(seat);
+        else this.broadcastState();
+    }
+
+    // Empties the seat and sends the chips back to the player's bankroll.
+    cashOut(seat) {
+        const { userId, username, chips, sessionId, holdTimer } = this.seats[seat];
+        clearTimeout(holdTimer);
         this.seats[seat] = null;
+        if (chips > 0) this.track(PokerRoom.wallet.give(userId, chips, "poker_cashout", `Poker cashout from ${this.tier} table`));
 
         console.log(`  🚶 ${username} left seat ${seat} (${chips} chips returned)`);
         this.systemMessage(`${username} left the table`);
-
         this.broadcast("player_left", { seat, username, chipsReturned: chips });
 
-        // Add back as spectator if client still connected
-        if (client) {
-            this.spectators.set(client.sessionId, {
-                userId: player.userId,
-                username,
-            });
-        }
-
+        // Back to watching, if they're still here
+        if (this.clients.some(c => c.sessionId === sessionId)) this.spectators.set(sessionId, { userId, username });
         this.broadcastTableInfo();
     }
 
     // ── Hand Flow ───────────────────────────────────────────────────────────
 
     tryStartNewHand() {
-        if (this.phase !== "waiting") return;
+        if (this.closing || this.phase !== "waiting") return;
 
         // Count players with chips who can play
-        const activePlayers = this.seats.filter(s => s && s.chips > 0);
+        const activePlayers = this.seats.filter(s => this.canPlay(s));
         if (activePlayers.length < 2) return;
 
         this.startNewHand();
+    }
+
+    canPlay(player) {
+        return Boolean(player && player.connected && player.chips > 0);
+    }
+
+    // True while cards are out and bets are open (not between hands).
+    handRunning() {
+        return this.phase !== "waiting" && this.phase !== "showdown";
     }
 
     startNewHand() {
         this.handNumber++;
         this.communityCards = [];
         this.pot = 0;
-        this.sidePots = [];
+        this.goneBets = [];
+        this.contested = false;
         this.minRaise = this.config.blinds[1];
-        this.lastRaise = this.config.blinds[1];
 
         // Reset all seated players
         for (let i = 0; i < MAX_SEATS; i++) {
             if (this.seats[i]) {
-                if (this.seats[i].chips > 0) {
-                    this.seats[i].status = "active";
-                } else {
-                    this.seats[i].status = "sitting_out";
-                }
+                this.seats[i].status = this.canPlay(this.seats[i]) ? "active" : "sitting_out";
                 this.seats[i].holeCards = [];
                 this.seats[i].currentBet = 0;
                 this.seats[i].totalBetThisHand = 0;
@@ -394,13 +413,6 @@ class PokerRoom extends Room {
 
         this.phase = "preflop";
 
-        // Action starts left of big blind (or SB in heads-up)
-        if (activePlayers.length === 2) {
-            this.currentTurn = sbSeat; // heads-up: SB acts first preflop
-        } else {
-            this.currentTurn = this.nextActiveSeat(bbSeat);
-        }
-
         this.broadcast("new_hand", {
             handNumber: this.handNumber,
             dealerSeat: this.dealerSeat,
@@ -409,8 +421,8 @@ class PokerRoom extends Room {
             blinds: this.config.blinds,
         });
 
-        this.broadcastState();
-        this.startTurnTimer();
+        // Action starts left of big blind (that's the SB in heads-up)
+        this.nextToAct(bbSeat);
     }
 
     postBlind(seat, amount) {
@@ -420,6 +432,7 @@ class PokerRoom extends Room {
         player.currentBet = actual;
         player.totalBetThisHand = actual;
         this.pot += actual;
+        if (player.chips === 0) player.status = "allin";
     }
 
     // ── Actions ─────────────────────────────────────────────────────────────
@@ -430,7 +443,7 @@ class PokerRoom extends Room {
             client.send("error", { message: "Not your turn" });
             return;
         }
-        if (this.phase === "waiting" || this.phase === "showdown") return;
+        if (!this.handRunning()) return;
 
         this.executeAction(seat, action, amount);
     }
@@ -438,8 +451,6 @@ class PokerRoom extends Room {
     executeAction(seat, action, amount = 0) {
         const player = this.seats[seat];
         if (!player || player.status !== "active") return;
-
-        this.clearTurnTimer();
 
         const highestBet = this.getHighestBet();
         const toCall = highestBet - player.currentBet;
@@ -455,7 +466,7 @@ class PokerRoom extends Room {
                 player.lastAction = "check";
                 break;
 
-            case "call":
+            case "call": {
                 const callAmount = Math.min(toCall, player.chips);
                 player.chips -= callAmount;
                 player.currentBet += callAmount;
@@ -464,24 +475,25 @@ class PokerRoom extends Room {
                 player.lastAction = "call";
                 if (player.chips === 0) player.status = "allin";
                 break;
+            }
 
-            case "raise":
-                if (amount < this.minRaise + highestBet && amount < player.chips + player.currentBet) {
-                    return; // raise too small
-                }
-                const raiseTotal = Math.min(amount, player.chips + player.currentBet);
+            case "raise": {
+                const everything = player.chips + player.currentBet;
+                if (!Number.isInteger(amount)) return;
+                if (amount < highestBet + this.minRaise && amount < everything) return; // raise too small
+                const raiseTotal = Math.min(amount, everything);
                 const raiseCost = raiseTotal - player.currentBet;
                 player.chips -= raiseCost;
                 this.pot += raiseCost;
-                this.lastRaise = raiseTotal - highestBet;
-                this.minRaise = this.lastRaise;
+                this.minRaise = Math.max(this.minRaise, raiseTotal - highestBet);
                 player.currentBet = raiseTotal;
                 player.totalBetThisHand += raiseCost;
                 player.lastAction = "raise";
                 if (player.chips === 0) player.status = "allin";
                 break;
+            }
 
-            case "all_in":
+            case "all_in": {
                 const allInAmount = player.chips;
                 player.chips = 0;
                 player.currentBet += allInAmount;
@@ -489,11 +501,9 @@ class PokerRoom extends Room {
                 this.pot += allInAmount;
                 player.status = "allin";
                 player.lastAction = "all_in";
-                if (player.currentBet > highestBet) {
-                    this.lastRaise = player.currentBet - highestBet;
-                    this.minRaise = Math.max(this.minRaise, this.lastRaise);
-                }
+                this.minRaise = Math.max(this.minRaise, player.currentBet - highestBet);
                 break;
+            }
         }
 
         this.broadcast("player_action", {
@@ -504,42 +514,35 @@ class PokerRoom extends Room {
             pot: this.pot,
         });
 
-        // Check if hand is over (everyone folded except one)
-        const remaining = this.getActivePlayers().filter(s => 
-            this.seats[s].status === "active" || this.seats[s].status === "allin"
-        );
-        
-        if (remaining.length === 1) {
+        this.nextToAct(seat);
+    }
+
+    // The one place that decides what happens after someone acts, leaves, or a
+    // new card comes: end the hand, deal on, or give the next player their turn.
+    nextToAct(fromSeat) {
+        this.clearTurnTimer();
+
+        const remaining = this.getActivePlayers();
+        if (remaining.length <= 1) {
             this.awardPot(remaining[0]);
             return;
         }
 
-        // Check if betting round is complete
-        if (this.isBettingRoundComplete()) {
-            this.advancePhase();
-        } else {
-            const next = this.nextActiveSeatForBetting(seat);
-            if (next === -1) {
-                this.advancePhase();
-            } else {
-                this.currentTurn = next;
+        const highestBet = this.getHighestBet();
+        const canAct = remaining.filter(s => this.seats[s].status === "active");
+        for (let i = 1; i <= MAX_SEATS; i++) {
+            const seat = (fromSeat + i) % MAX_SEATS;
+            if (!canAct.includes(seat)) continue;
+            const p = this.seats[seat];
+            // Owes chips, or hasn't spoken yet and has someone left to bet against
+            if (p.currentBet < highestBet || (p.lastAction === null && canAct.length > 1)) {
+                this.currentTurn = seat;
                 this.broadcastState();
                 this.startTurnTimer();
+                return;
             }
         }
-    }
-
-    isBettingRoundComplete() {
-        const highestBet = this.getHighestBet();
-        const activePlayers = this.getActivePlayers().filter(s => this.seats[s].status === "active");
-
-        // All active (non-allin) players must have matched the highest bet and acted
-        for (const seat of activePlayers) {
-            const p = this.seats[seat];
-            if (p.currentBet < highestBet && p.chips > 0) return false;
-            if (p.lastAction === null) return false;
-        }
-        return true;
+        this.advancePhase();
     }
 
     advancePhase() {
@@ -552,12 +555,9 @@ class PokerRoom extends Room {
         }
         this.minRaise = this.config.blinds[1];
 
-        // Check if only one non-allin player left (rest are allin)
+        // Nobody left to bet against (the rest are all in): run out the board
         const canAct = this.getActivePlayers().filter(s => this.seats[s].status === "active");
-        const allIn = this.getActivePlayers().filter(s => this.seats[s].status === "allin");
-
         if (canAct.length <= 1) {
-            // Run out remaining community cards
             while (this.communityCards.length < 5) {
                 this.deck.pop(); // burn
                 this.communityCards.push(this.deck.pop());
@@ -592,83 +592,50 @@ class PokerRoom extends Room {
         }
 
         // First to act after flop = first active player left of dealer
-        const nextSeat = this.nextActiveSeatForBetting(this.dealerSeat);
-        if (nextSeat === -1) {
-            // No one can act — run to showdown
-            while (this.communityCards.length < 5) {
-                this.deck.pop();
-                const c = this.deck.pop();
-                if (c) this.communityCards.push(c);
-            }
-            this.broadcast("community_cards", { cards: this.communityCards, phase: "runout" });
-            this.showdown();
-            return;
-        }
-        this.currentTurn = nextSeat;
-        this.broadcastState();
-        this.startTurnTimer();
+        this.nextToAct(this.dealerSeat);
     }
 
     // ── Showdown ────────────────────────────────────────────────────────────
 
     showdown() {
         this.phase = "showdown";
+        this.contested = true;
+        this.currentTurn = -1;
         this.clearTurnTimer();
 
-        const inHand = this.getActivePlayers().filter(s =>
-            this.seats[s].status === "active" || this.seats[s].status === "allin"
-        );
-
-        // Calculate side pots
-        const pots = this.calculateSidePots(inHand);
-
-        const results = [];
-
-        for (const pot of pots) {
-            // Only evaluate seats that actually hold two cards. A disconnected/
-            // folded seat with no holeCards would otherwise crash determineWinners
-            // (the "reading 'hand'" onLeave error).
-            const eligible = pot.eligible
-                .filter(seat => this.seats[seat] &&
-                                Array.isArray(this.seats[seat].holeCards) &&
-                                this.seats[seat].holeCards.length === 2)
-                .map(seat => ({
-                    seatIndex: seat,
-                    holeCards: this.seats[seat].holeCards,
-                }));
-            if (eligible.length === 0) continue;
-
-            const winners = determineWinners(eligible, this.communityCards);
-            const winnerSeats = winners.filter(w => w.isWinner && w.hand);
-            if (winnerSeats.length === 0) continue;
-            const share = Math.floor(pot.amount / winnerSeats.length);
-
-            for (const w of winnerSeats) {
-                this.seats[w.seatIndex].chips += share;
-                results.push({
-                    seat: w.seatIndex,
-                    username: this.seats[w.seatIndex].username,
-                    holeCards: this.seats[w.seatIndex].holeCards,
-                    handName: w.hand.name,
-                    handCards: w.hand.cards,
-                    chipsWon: share,
-                });
-            }
-        }
-
-        // Apply rake
+        const pots = this.calculateSidePots(this.getActivePlayers());
         const totalPot = pots.reduce((sum, p) => sum + p.amount, 0);
         const rake = Math.min(Math.floor(totalPot * RAKE_PCT), RAKE_CAP);
         this.rakeCollected += rake;
 
-        // Deduct rake from winner(s)
-        if (results.length > 0 && rake > 0) {
-            const rakePerWinner = Math.floor(rake / results.length);
-            for (const r of results) {
-                this.seats[r.seat].chips -= rakePerWinner;
-                r.chipsWon -= rakePerWinner;
-            }
-        }
+        const results = [];
+        let rakeLeft = rake;
+        pots.forEach((pot, n) => {
+            // Each pot pays its share of the rake, so a small pot can't be charged for a big one
+            const potRake = n === pots.length - 1 ? rakeLeft : Math.floor(rake * pot.amount / totalPot);
+            rakeLeft -= potRake;
+            const toWin = pot.amount - potRake;
+
+            const winners = determineWinners(
+                pot.eligible.map(seat => ({ seatIndex: seat, holeCards: this.seats[seat].holeCards })),
+                this.communityCards,
+            ).filter(w => w.isWinner);
+
+            winners.forEach((w, i) => {
+                // Odd chips from a split go to the first winners
+                const share = Math.floor(toWin / winners.length) + (i < toWin % winners.length ? 1 : 0);
+                const player = this.seats[w.seatIndex];
+                player.chips += share;
+                results.push({
+                    seat: w.seatIndex,
+                    username: player.username,
+                    holeCards: player.holeCards,
+                    handName: w.hand.name,
+                    handCards: w.hand.cards,
+                    chipsWon: share,
+                });
+            });
+        });
 
         // Broadcast showdown results (reveal hole cards)
         this.broadcast("showdown", {
@@ -681,26 +648,35 @@ class PokerRoom extends Room {
         // Log hand (would save to Supabase)
         console.log(`  🃏 Hand #${this.handNumber} — pot: ${totalPot}, rake: ${rake}, winner(s): ${results.map(r => r.username).join(', ')}`);
 
-        // Start next hand after delay
-        setTimeout(() => {
-            this.phase = "waiting";
+        this.finishHand(TIME.showdown);
+    }
 
-            // Remove players with 0 chips
+    // Shows the result for a moment, then clears the table and deals again.
+    finishHand(pause) {
+        this.broadcastState();
+        this.handTimer = setTimeout(() => {
+            this.phase = "waiting";
+            this.pot = 0;
+            this.goneBets = [];
+            this.communityCards = [];
+
             for (let i = 0; i < MAX_SEATS; i++) {
-                if (this.seats[i] && this.seats[i].chips <= 0) {
-                    this.broadcast("player_busted", {
-                        seat: i,
-                        username: this.seats[i].username,
-                    });
+                const player = this.seats[i];
+                if (!player) continue;
+                Object.assign(player, { status: "sitting_out", holeCards: [], currentBet: 0, totalBetThisHand: 0, lastAction: null });
+                if (player.chips <= 0) {
                     // Keep them seated but sitting_out — they can add chips
-                    this.seats[i].status = "sitting_out";
+                    this.broadcast("player_busted", { seat: i, username: player.username });
                     // Bankroll floor — if player has less than 1000 total, top them up
-                    this.applyBankrollFloor(this.seats[i].userId, this.seats[i].username);
+                    this.track(PokerRoom.wallet.floor(player.userId).catch((err) =>
+                        console.error(`  ❌ Bankroll floor failed for ${player.username}:`, err.message)));
                 }
+                if (player.leaving) this.cashOut(i);
             }
 
+            this.broadcastState();
             this.tryStartNewHand();
-        }, SHOWDOWN_PAUSE); // pause between hands (see SHOWDOWN_PAUSE)
+        }, pause);
     }
 
     calculateSidePots(inHand) {
@@ -710,6 +686,10 @@ class PokerRoom extends Room {
             totalBet: this.seats[seat].totalBetThisHand,
         })).sort((a, b) => a.totalBet - b.totalBet);
 
+        const everyBet = [
+            ...this.seats.filter(Boolean).map(s => s.totalBetThisHand),
+            ...this.goneBets.map(b => b.amount),
+        ];
         const pots = [];
         let previousBet = 0;
 
@@ -720,13 +700,11 @@ class PokerRoom extends Room {
             const increment = currentBet - previousBet;
             // Everyone who bet at least this much contributes
             const eligible = bets.filter(b => b.totalBet >= currentBet).map(b => b.seat);
-            // Count all players who contributed to this level (including folded)
+            // Count everyone who contributed to this level, including players who folded or left
             let potAmount = 0;
-            for (let s = 0; s < MAX_SEATS; s++) {
-                if (this.seats[s]) {
-                    const contributed = Math.min(this.seats[s].totalBetThisHand - previousBet, increment);
-                    if (contributed > 0) potAmount += contributed;
-                }
+            for (const total of everyBet) {
+                const contributed = Math.min(total - previousBet, increment);
+                if (contributed > 0) potAmount += contributed;
             }
 
             if (potAmount > 0) {
@@ -735,15 +713,15 @@ class PokerRoom extends Room {
             previousBet = currentBet;
         }
 
-        // If no side pots, just use main pot
-        if (pots.length === 0) {
-            pots.push({ amount: this.pot, eligible: inHand });
-        }
+        // A player who folded may have bet more than anyone still in. That goes in the last pot.
+        pots[pots.length - 1].amount += this.pot - pots.reduce((sum, p) => sum + p.amount, 0);
 
         return pots;
     }
 
     awardPot(winningSeat) {
+        this.phase = "showdown"; // the hand is over, so nobody can act on it again
+        this.currentTurn = -1;
         const player = this.seats[winningSeat];
         const rake = Math.min(Math.floor(this.pot * RAKE_PCT), RAKE_CAP);
         const winnings = this.pot - rake;
@@ -761,10 +739,7 @@ class PokerRoom extends Room {
         console.log(`  🃏 Hand #${this.handNumber} — ${player.username} wins ${winnings} (all folded), rake: ${rake}`);
         this.systemMessage(`${player.username} wins $${winnings.toLocaleString()} — everyone folded`);
 
-        setTimeout(() => {
-            this.phase = "waiting";
-            this.tryStartNewHand();
-        }, 2000);
+        this.finishHand(TIME.foldedOut);
     }
 
     // ── Turn Timer ──────────────────────────────────────────────────────────
@@ -772,18 +747,11 @@ class PokerRoom extends Room {
     startTurnTimer() {
         this.clearTurnTimer();
 
-        // Safety — if no valid turn, advance phase
-        if (this.currentTurn === -1 || !this.seats[this.currentTurn]) {
-            console.warn('startTurnTimer called with invalid seat, advancing phase');
-            this.advancePhase();
-            return;
-        }
-
-        let timeLeft = TURN_TIME;
+        let timeLeft = TIME.turn;
 
         this.broadcast("turn_change", {
             seat: this.currentTurn,
-            timeLimit: TURN_TIME,
+            timeLimit: TIME.turn,
         });
 
         this.turnTimer = setInterval(() => {
@@ -808,14 +776,13 @@ class PokerRoom extends Room {
 
     // ── Chat ────────────────────────────────────────────────────────────────
 
-    handleChat(client, { message, type = "text" }) {
-        if (!message || message.length > 200) return;
-        
-        const username = client.userData?.username || "Player";
+    handleChat(client, { message, type }) {
+        if (typeof message !== "string" || !message || message.length > 200) return;
+
         const chatMsg = {
-            username,
-            message: type === "emote" ? message : message.substring(0, 200),
-            type,
+            username: client.userData.username,
+            message,
+            type: type === "emote" ? "emote" : "text", // "system" is only for the table itself
             timestamp: Date.now(),
         };
 
@@ -830,59 +797,34 @@ class PokerRoom extends Room {
     async handleAddChips(client, { amount }) {
         const seat = this.findSeatBySession(client.sessionId);
         if (seat === null) return;
-        
+
         const player = this.seats[seat];
-        if (this.phase !== "waiting" && player.status !== "sitting_out") {
-            client.send("error", { message: "Can only add chips between hands" });
+        const problem = () => {
+            if (this.seats[seat] !== player) return "You're not seated";
+            if (this.phase !== "waiting" && player.status !== "sitting_out") return "Can only add chips between hands";
+            if (player.chips + amount > this.config.maxBuy) return `Max buy-in is ${this.config.maxBuy}`;
+            return null;
+        };
+        if (!Number.isInteger(amount) || amount <= 0) return;
+        if (problem()) {
+            client.send("error", { message: problem() });
             return;
         }
 
-        if (player.chips + amount > this.config.maxBuy) {
-            client.send("error", { message: `Max buy-in is ${this.config.maxBuy}` });
-            return;
-        }
+        if (!(await this.pay(client, amount, "poker_addon", `Poker add-on (${this.tier} table)`))) return;
 
-        // Deduct from Supabase bankroll
-        try {
-            const { data: profile } = await supabase
-                .from('profiles')
-                .select('bankroll')
-                .eq('user_id', player.userId)
-                .single();
-
-            if (!profile || profile.bankroll < amount) {
-                client.send("error", { message: "Not enough OTJ Bucks" });
-                return;
-            }
-
-            await supabase
-                .from('profiles')
-                .update({ bankroll: profile.bankroll - amount })
-                .eq('user_id', player.userId);
-
-            try {
-                await supabase.from('bucks_ledger').insert({
-                    user_id: player.userId,
-                    type: 'poker_addon',
-                    amount: -amount,
-                    balance_after: profile.bankroll - amount,
-                    note: `Poker add-on (${this.tier} table)`,
-                });
-            } catch (_) {}
-        } catch (err) {
-            console.error('Add chips Supabase error:', err);
-            client.send("error", { message: "Failed to deduct bucks" });
+        // A hand may have started while the payment went through
+        if (this.closing || problem()) {
+            const why = problem();
+            await PokerRoom.wallet.give(player.userId, amount, "poker_cashout", "Poker add-on returned");
+            if (why) client.send("error", { message: why });
             return;
         }
 
         player.chips += amount;
-        
         this.broadcast("chips_added", { seat, amount, total: player.chips });
-        
-        // If they were sitting out with 0 chips, try starting
-        if (player.status === "sitting_out" && player.chips > 0) {
-            this.tryStartNewHand();
-        }
+        this.broadcastState();
+        this.tryStartNewHand();
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
@@ -925,17 +867,6 @@ class PokerRoom extends Room {
         return fromSeat;
     }
 
-    nextActiveSeatForBetting(fromSeat) {
-        // Find next seat that can still act (not folded, not allin)
-        for (let i = 1; i <= MAX_SEATS; i++) {
-            const seat = (fromSeat + i) % MAX_SEATS;
-            if (this.seats[seat] && this.seats[seat].status === "active") {
-                return seat;
-            }
-        }
-        return -1;
-    }
-
     getHighestBet() {
         let max = 0;
         for (const s of this.seats) {
@@ -975,11 +906,11 @@ class PokerRoom extends Room {
                     avatar: s.avatar,
                     chips: s.chips,
                     currentBet: s.currentBet,
-                    status: s.status,
+                    status: s.connected ? s.status : "disconnected",
                     lastAction: s.lastAction,
                     isDealer: s.isDealer,
                     // Only show hole cards to the player themselves
-                    holeCards: i === mySeat ? s.holeCards : (this.phase === "showdown" && (s.status === "active" || s.status === "allin") ? s.holeCards : []),
+                    holeCards: i === mySeat ? s.holeCards : (this.phase === "showdown" && this.contested && (s.status === "active" || s.status === "allin") ? s.holeCards : []),
                 };
             }),
             spectatorCount: this.spectators.size,
@@ -1003,93 +934,44 @@ class PokerRoom extends Room {
         });
     }
 
-    // ── Bankroll Integration ────────────────────────────────────────────────
+    // ── Closing up ──────────────────────────────────────────────────────────
 
-    async returnChipsToBank(userId, chips, username) {
-        if (!userId || chips <= 0) return;
-        try {
-            const { data: profile } = await supabase
-                .from('profiles')
-                .select('bankroll')
-                .eq('user_id', userId)
-                .single();
-
-            if (profile) {
-                const newBankroll = (profile.bankroll || 0) + chips;
-                await supabase
-                    .from('profiles')
-                    .update({ bankroll: newBankroll })
-                    .eq('user_id', userId);
-
-                try {
-                    await supabase.from('bucks_ledger').insert({
-                        user_id: userId,
-                        type: 'poker_cashout',
-                        amount: chips,
-                        balance_after: newBankroll,
-                        note: `Poker cashout from ${this.tier} table`,
-                    });
-                } catch (_) {}
-
-                console.log(`  💰 Returned ${chips} to ${username}'s bankroll (new: ${newBankroll})`);
-            }
-        } catch (err) {
-            console.error(`  ❌ Failed to return ${chips} to ${username}:`, err.message);
-        }
+    onBeforeShutdown() {
+        this.closing = true; // so that being disconnected doesn't count as folding
+        super.onBeforeShutdown();
     }
 
-    // Newbie safety net: when a player busts, if their total bankroll has fallen
-    // below the floor, top them back up so they can keep playing. This method was
-    // referenced on bust (line ~688) but never implemented — its absence was the
-    // TypeError that crashed the room and stopped chips from being returned.
-    async applyBankrollFloor(userId, username) {
-        if (!userId) return;
-        const FLOOR = 1000; // OTJ Bucks — tune or remove to disable the floor
-        try {
-            const { data: profile } = await supabase
-                .from('profiles')
-                .select('bankroll')
-                .eq('user_id', userId)
-                .single();
-            if (!profile) return;
-            const current = profile.bankroll || 0;
-            if (current >= FLOOR) return;
-
-            const topUp = FLOOR - current;
-            await supabase
-                .from('profiles')
-                .update({ bankroll: FLOOR })
-                .eq('user_id', userId);
-
-            try {
-                await supabase.from('bucks_ledger').insert({
-                    user_id: userId,
-                    type: 'bankroll_floor',
-                    amount: topUp,
-                    balance_after: FLOOR,
-                    note: 'Bankroll floor top-up',
-                });
-            } catch (_) {}
-
-            console.log(`  🎁 Bankroll floor: topped ${username} up to ${FLOOR} (+${topUp})`);
-        } catch (err) {
-            console.error(`  ❌ applyBankrollFloor failed for ${username}:`, err.message);
-        }
-    }
-
-    onDispose() {
+    // Also runs when the server restarts for an update. A hand that was cut
+    // short is called off: everyone gets their stack and their bets back.
+    async onDispose() {
+        if (!this.seats) return; // the room was refused before it opened
+        this.closing = true;
         this.clearTurnTimer();
-        for (const timer of this.disconnectTimers.values()) {
-            clearTimeout(timer);
+        clearTimeout(this.handTimer);
+        clearTimeout(this.idleTimer);
+
+        const owed = this.handRunning() ? [...this.goneBets] : [];
+        for (const player of this.seats) {
+            if (!player) continue;
+            clearTimeout(player.holdTimer);
+            owed.push({ userId: player.userId, amount: player.chips + (this.handRunning() ? player.totalBetThisHand : 0) });
         }
-        // Return chips to all remaining seated players
-        for (let i = 0; i < MAX_SEATS; i++) {
-            if (this.seats[i] && this.seats[i].chips > 0) {
-                this.returnChipsToBank(this.seats[i].userId, this.seats[i].chips, this.seats[i].username);
-            }
+        this.seats.fill(null);
+
+        for (const { userId, amount } of owed) {
+            if (amount > 0) this.track(PokerRoom.wallet.give(userId, amount, "poker_cashout", `Poker table closed (${this.tier})`));
         }
+        await Promise.allSettled([...this.unfinished]);
         console.log(`🃏 PokerRoom disposed: ${this.tableName}`);
     }
 }
 
-module.exports = { PokerRoom };
+// Who is this, and where are their Bucks? The tests plug in pretend ones.
+PokerRoom.wallet = createWallet(supabase);
+PokerRoom.identify = async (token) => {
+    if (typeof token !== "string") return null;
+    const { data, error } = await supabase.auth.getUser(token);
+    return error ? null : data.user.id;
+};
+
+module.exports = { PokerRoom, TIME };
